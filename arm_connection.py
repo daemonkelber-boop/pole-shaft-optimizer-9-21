@@ -371,8 +371,10 @@ class ArmEndForces:
 
 
 #: candidate XML field names (first found wins). Detailed Tubular Davit Arm
-#: Usages has the pole-usage schema with vert_mom / horz_mom; the shear field
-#: names are NOT yet confirmed on a real export -- verify before using forces.
+#: Usages: vert_mom, horz_mom, tors_mom, axial_force, vert_shear, horz_shear --
+#: confirmed on a PLS-POLE 21.01 export (001_RS-S01_105). Read at the ARM
+#: davit's Origin (arm base at the bracket face), not at a carrier stub: the
+#: 001 sheet's forces are that arm-base set rounded up.
 _FORCE_FIELDS = {
     "m_vert": ("vert_mom", "vert_mom_local_mx", "trans_mom_local_mx"),
     "m_horz": ("horz_mom", "horz_mom_local_my", "long_mom_local_my"),
@@ -428,15 +430,24 @@ def inputs_from_layout(L, parsed: Optional[dict] = None) -> list[ArmConnInput]:
     PLS-POLE bracket davit). Arm diameter = the arm's base outer diameter
     from the XML (taken as across flats), thickness from its property set.
     Bracket type 'None' -- nothing is assumed until the user sets it."""
-    thick = {}
+    thick, carriers = {}, set()
     if parsed is not None:
-        for inst in parsed.get("tables", {}).get("tubular_davit_properties", []):
+        T = parsed.get("tables", {})
+        for inst in T.get("tubular_davit_properties", []):
             for r in inst.get("rows", []):
                 thick[r.get("davit_property_label")] = _num(r.get("thickness")) or 0.0
+        # a davit that another davit hangs off (attach 'fswr:x') is a stub /
+        # PLS-POLE bracket member, not the arm (e.g. 'FICT sw' carrying 'swr')
+        for inst in T.get("tubular_davit_arm_connectivity", []):
+            for r in inst.get("rows", []):
+                att = r.get("attach_label")
+                att = att.get("value") if isinstance(att, dict) else att
+                if att and not str(att).startswith("P:") and ":" in str(att):
+                    carriers.add(str(att).split(":", 1)[0])
     s_of = {a.label: a.from_top for a in L.attachments}
     out = []
     for a in L.arms:
-        if a.is_bracket or not a.points or a.attach not in s_of:
+        if a.is_bracket or a.label in carriers or not a.points or a.attach not in s_of:
             continue
         out.append(ArmConnInput(
             label=f"{a.attach} ({a.label})", from_top=s_of[a.attach], azimuth=a.azimuth,
