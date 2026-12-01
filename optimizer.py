@@ -161,6 +161,10 @@ class OptConstraints:
     #: Empty = off. Hard rule: a candidate whose slip joint zone breaks any
     #: station is rejected, and the splice-height search skips those splices.
     keepout: List = field(default_factory=list)
+    #: arm connection width fit (arm_connection.ArmFitRule list). Empty = off.
+    #: Hard rule: the pole across flats at each arm must take the thru-vangs,
+    #: D_AF >= w_vang_outer + 2 (t_wall + c), with the candidate's own D and wall.
+    arm_fit: List = field(default_factory=list)
     #: custom shaft layout (Pole View tab): fabricated lengths of tubes
     #: 1..n-1, top -> down; the bottom tube takes the remaining height.
     #: None = off. When set, ONLY this layout is searched (no splice search,
@@ -337,6 +341,12 @@ def make_spec(d: Design, H: float, emb: float, C: OptConstraints,
                 if why:
                     return None, (f"{kind_} joint below tube {no_} "
                                   f"({zt_:.2f}-{zb_:.2f} ft from top) vs {st_.label}: {why}")
+    if C.arm_fit:
+        from arm_connection import rule_conflict
+        for r_ in C.arm_fit:
+            why = rule_conflict(lay_all, spec.taper, spec.slip_clearance, r_)
+            if why:
+                return None, f"arm connection width: {why}"
     if abs(spec.base_diameter - d.base) > 0.01:     # internal consistency
         return None, f"base D {spec.base_diameter:.3f} != {d.base}"
     return spec, ''

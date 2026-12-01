@@ -44,6 +44,9 @@ strength.py              ASCE 48-19 section checks — calls mechanics_engine
 mechanics_engine.py      Perimeter stress check (Fa, Fb, combined, shear)
 weight.py                Steel weight from geometry (490 lb/ft³)
 optimizer.py             Minimum-weight search (coarse screen → fine refine → verify)
+arm_connection.py        Arm-to-pole thru-vang connection (bent / 3-piece bracket, per the Arm
+                         Connection Design Mathcad sheets): pole width fit at each arm; framework
+                         for the full design (arm-end forces per load case from the XML)
 extract_dataset.py       Utility to extract training/validation data from XML exports
 check_all.py             Batch validation script against a set of reference XML files
 ```
@@ -123,3 +126,16 @@ The engine has been verified against real PLS-POLE exports:
 - Per-tube weights reproduced to **< 0.15%**; total shaft weight to **< 0.4 lb**
 - Tip deflection reproduced to within **< 2%** (midpoint lap stiffness, base-plate pole)
 - ASCE 48-19 Fa (local buckling) matches PLS-POLE when using the same bend radius factor
+
+---
+
+## Arm connection width fit (Tab 8 · Pole View, enforced in Tab 6)
+
+Thru-vangs pass through the pole, so at every checked arm the pole across flats must satisfy
+`D_AF >= w_vang_outer + 2 × (wall + c)` (Arm Connection Design Mathcad sheets: bent bracket v2.0.2,
+3-piece bracket v1.0.6). The app uses the actual tube diameter and wall at the arm elevation (both
+walls inside a slip-joint lap). The bracket type is chosen per arm; a blank clearance uses the
+per-type setting (sheet values: bent 1.0 in, 3-piece 1.5 in). Optional bolt inputs give the vang
+height, which the slip-joint clearance check can use instead of the typed height. Scope: width fit
+only — bolt, vang, bracket and weld strength are not checked yet. Regression against the sheets:
+`pytest tests/test_arm_connection.py`.
