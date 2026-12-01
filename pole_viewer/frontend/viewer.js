@@ -378,6 +378,31 @@ function build(sc) {
       label(a.tag, tipP, C.text, true);
     }
   }
+  // arm connections: thru-vangs + bracket (inches -> ft), local x along the arm
+  for (const c of (sc.conns || [])) {
+    const grp = new THREE.Group();
+    grp.position.y = c.y;
+    grp.rotation.y = -c.az * Math.PI / 180;
+    const col = c.ok ? C.bracket : C.bad;
+    const box = (x0, x1, z, len_h, thick, w_) => {
+      const L = Math.max(x1 - x0, 0.01) / 12;
+      const m = new THREE.Mesh(new THREE.BoxGeometry(L, len_h / 12, thick / 12),
+        mat(col, { transparent: true, opacity: w_ || 0.92 }));
+      m.position.set((x0 + x1) / 24, 0, z / 12);
+      grp.add(addPick(m, c.info));
+    };
+    const R = c.D / 2, bolt = R + c.clr;
+    const xs = -(R + Math.max(c.tv, 1.0)), xe = bolt + c.le;          // vangs through the pole
+    for (const sgn of [-1, 1]) box(xs, xe, sgn * (c.wv - c.tv) / 2, c.h, c.tv);
+    const fx = bolt + c.l2b;                                            // inner face of bracket
+    for (const sgn of [-1, 1]) box(bolt - c.le, fx, sgn * (c.wi + (c.wo - c.wi) / 2) / 2, c.h,
+                                   (c.wo - c.wi) / 2);
+    const fm = new THREE.Mesh(new THREE.BoxGeometry(c.tf / 12, c.hf / 12, c.wf / 12),
+      mat(col, { transparent: true, opacity: 0.92 }));
+    fm.position.set((fx + c.tf / 2) / 12, 0, 0);
+    grp.add(addPick(fm, c.info));
+    model.add(grp);
+  }
   for (const v of sc.vangs) {
     const p = azDir(v.az).multiplyScalar(v.h).add(new THREE.Vector3(0, v.y - 0.35, 0));
     const m = new THREE.Mesh(new THREE.SphereGeometry(0.28, 12, 8), mat(C.primary, { flatShading: false }));

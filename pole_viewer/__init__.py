@@ -28,7 +28,35 @@ def _d_at(L, from_top: float) -> float:
     return L.tubes[-1].d_bot
 
 
-def scene_from(L, results, T: dict, token: str = "") -> dict:
+def _conns(conns, agl) -> list:
+    """Thru-vangs + bracket of each checked arm connection (arm_connection.FitResult),
+    in inches, drawn schematically: vangs run through the pole and out to the
+    bolt line + edge distance; bracket legs and face sit outboard of the bolts.
+    clr = 3 in pole face to first bolt (sheet value); L_e = 1.5 in when no bolts."""
+    out = []
+    for r in conns or []:
+        g, i, s = r.geom, r.inp, r.sec
+        if r.ok is None or not g.ok or s is None:
+            continue
+        le = g.L_e or 1.5
+        t_face = (i.t_face or i.t_legs) if i.bracket == "3-piece" else i.t_brkt
+        h = g.h_vang or g.h_vang_arm
+        rad = g.rad_brkt or 0.0
+        l2b = g.L_brkt_2B or (le + rad + 0.5 if i.bracket == "Bent" else le + 0.5 * i.t_legs + 0.3125)
+        info = (f"<b>{i.label}</b> · {i.bracket} bracket<br>pole {s.d_af:.2f} in AF ({s.tube}), wall "
+                f"{s.t_eff:.4g} in<br>vangs {g.w_vang_outer:.3f} in out-to-out × {g.t_vang:.4g} in"
+                f"<br>needs {r.d_min:.3f} in AF · margin {r.margin:+.3f} in"
+                + ("" if r.ok else f"<br><b>✗ {r.reason}</b>")
+                + ("" if g.h_vang else "<br>height from arm size (no bolts entered)")
+                + "<br><i>schematic: plate lengths approximate</i>")
+        out.append(dict(label=i.label, y=agl(i.from_top), az=i.azimuth, D=s.d_af, wv=g.w_vang_outer,
+                        tv=g.t_vang, h=h, clr=3.0, le=le, l2b=l2b, tf=t_face,
+                        wi=g.w_brkt_inner, wo=g.w_brkt_outer, wf=(g.w_face or g.w_brkt_outer),
+                        hf=(g.h_face or h), ok=bool(r.ok), info=info))
+    return out
+
+
+def scene_from(L, results, T: dict, token: str = "", conns=None) -> dict:
     results = results or []
     bad_joints = set().union(*[r.bad_joints for r in results]) if results else set()
     agl = L.agl_of
@@ -133,7 +161,7 @@ def scene_from(L, results, T: dict, token: str = "") -> dict:
                 ground=max(L.base_diameter / 12.0, (L.base_plate.diameter / 12.0) if L.base_plate else 0) * 0.75,
                 reach=reach)
     return dict(token=token, colors=colors, pole=pole, tubes=tubes, laps=laps, stations=stations,
-                arms=arms, vangs=vangs, plate=plate, focus=focus)
+                arms=arms, vangs=vangs, plate=plate, focus=focus, conns=_conns(conns, agl))
 
 
 def pole_viewer(scene: dict, height: int = 820, key: str | None = None):

@@ -554,6 +554,13 @@ def ko_stations(L, path):
     optimizer. Group members are used with their own heights / clearances."""
     from keepout import stations_from_df, group_station
     sts = stations_from_df(ko_table(L, path))
+    calc_h = ac_heights(path)          # arm connection heights, if chosen in Tab 8
+    for s_ in sts:
+        if s_.label in calc_h:
+            s_.height_in = calc_h[s_.label]
+            if s_.kind == "None":
+                s_.kind = "Bracket"
+            s_.source = "arm connection"
     out = [s_ for s_ in sts if s_.checked]
     names = st.session_state.get(f"ko_grp_{os.path.basename(path)}") or []
     g = group_station(" + ".join(names) + " same shaft", [s_ for s_ in sts if s_.label in names])
@@ -574,6 +581,83 @@ def ko_table(L, path):
             columns=KO_COLS)
         st.session_state[f"ko_ver_{os.path.basename(path)}"] = 0
     return st.session_state[k]
+
+
+AC_COLS = ["Item", "Attach", "Arm", "from_top", "Azimuth (deg)", "Bracket type", "Arm AF (in)",
+           "Arm flats", "Orientation", "t arm (in)", "t bracket (in)", "Bend", "Vang reduction (in)",
+           "t legs (in)", "t face (in)", "Bolt d (in)", "Bolts per vang", "Bolt spacing (in)",
+           "Clearance c (in)", "Source"]
+AC_HMODES = ["Typed in the table above", "From the arm connection (calculated)"]
+
+
+def ac_table(L, path, parsed):
+    """Arm connection table for this XML (canonical, 'from_top' in ft). One row per
+    arm off a pole attachment; bracket type 'None' until the user sets it."""
+    from arm_connection import inputs_from_layout
+    k = f"ac_{os.path.basename(path)}"
+    if k not in st.session_state:
+        nan = float("nan")
+        st.session_state[k] = pd.DataFrame([{
+            "Item": i.label, "Attach": i.label.split(" (")[0], "Arm": i.arm_label,
+            "from_top": i.from_top, "Azimuth (deg)": i.azimuth, "Bracket type": "None",
+            "Arm AF (in)": i.d_arm_af, "Arm flats": i.arm_flats, "Orientation": "F-F",
+            "t arm (in)": i.t_arm or nan, "t bracket (in)": nan, "Bend": "Hot",
+            "Vang reduction (in)": 0.0, "t legs (in)": nan, "t face (in)": nan,
+            "Bolt d (in)": nan, "Bolts per vang": nan, "Bolt spacing (in)": nan,
+            "Clearance c (in)": nan, "Source": "XML"} for i in inputs_from_layout(L, parsed)],
+            columns=AC_COLS)
+        st.session_state[f"ac_ver_{os.path.basename(path)}"] = 0
+    return st.session_state[k]
+
+
+def ac_inputs(path):
+    """ArmConnInput list from the stored table (empty list before Tab 8 builds it).
+    A blank clearance uses the per-type setting (Tab 8)."""
+    from arm_connection import ArmConnInput
+    df = st.session_state.get(f"ac_{os.path.basename(path)}")
+    if df is None:
+        return []
+    S_ = st.session_state
+    cdef = {"Bent": float(S_.get("ac_c_bent", 1.0)), "3-piece": float(S_.get("ac_c_3pc", 1.5))}
+
+    def f(v, d=0.0):
+        try:
+            v = float(v)
+            return d if v != v else v
+        except (TypeError, ValueError):
+            return d
+    out = []
+    for _, r in df.iterrows():
+        bt = str(r["Bracket type"])
+        c_ = f(r["Clearance c (in)"], None)
+        out.append(ArmConnInput(
+            label=str(r["Item"]), from_top=f(r["from_top"]), bracket=bt,
+            azimuth=f(r["Azimuth (deg)"]), d_arm_af=f(r["Arm AF (in)"]),
+            arm_flats=int(f(r["Arm flats"], 8)), orientation=str(r["Orientation"]),
+            t_arm=f(r["t arm (in)"]), t_brkt=f(r["t bracket (in)"]), bend=str(r["Bend"]),
+            vang_red=f(r["Vang reduction (in)"]), t_legs=f(r["t legs (in)"]),
+            t_face=f(r["t face (in)"]),
+            clearance=(c_ if c_ is not None else cdef.get(bt, 0.0)),
+            d_bolt=f(r["Bolt d (in)"]), n_bolts=int(f(r["Bolts per vang"])),
+            sp=f(r["Bolt spacing (in)"]), arm_label=str(r["Arm"])))
+    return out
+
+
+def ac_heights(path):
+    """{attach label: calculated connection height (in)} when the user chose
+    calculated heights for the clearance check; {} otherwise."""
+    if st.session_state.get(f"ac_hmode_{os.path.basename(path)}") != AC_HMODES[1]:
+        return {}
+    from arm_connection import connection_geometry
+    df = st.session_state.get(f"ac_{os.path.basename(path)}")
+    out = {}
+    for i, (_, r) in zip(ac_inputs(path), (df.iterrows() if df is not None else [])):
+        g = connection_geometry(i)
+        h_ = g.height if g.ok else None
+        if h_:
+            k_ = str(r["Attach"])
+            out[k_] = max(out.get(k_, 0.0), h_)
+    return out
 
 
 tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
@@ -1217,7 +1301,7 @@ with tab6:
                 strength_target=100.0, defl_target=100.0, tolerance_pct=0.0,
                 fab_penalty_pct=2.0,
                 n_alternates=10, log_all=False, time_limit_min=15.0, max_evals=200000,
-                bp_on=True, ko_on=False, cs_on=False, fixn_on=False, fixn=4)
+                bp_on=True, ko_on=False, ac_on=True, cs_on=False, fixn_on=False, fixn=4)
             for k, v in DEF.items():
                 st.session_state.setdefault(f"o_{k}", v)
             if st.button("↺ Reset all constraints to defaults"):
@@ -1402,6 +1486,27 @@ with tab6:
                     st.caption("No checked rows yet: set brackets/vangs or clearances in "
                                "Tab 8 · Pole View and click Update there. With no rows, enforcing "
                                "changes nothing.")
+                st.markdown("**Arm connection width fit (thru-vangs)**")
+                from arm_connection import rules_from_inputs as _ac_rules
+                ac_table(_L6, tmp_path, p6)
+                _ac6, _ac6_err = _ac_rules(ac_inputs(tmp_path))
+                st.checkbox("Reject designs where an arm connection does not fit the pole", key="o_ac_on",
+                            help="Hard rule. At each checked arm in Tab 8 · Pole View the candidate's "
+                                 "pole across flats must be at least w_vang_outer + 2 × (wall + c), "
+                                 "using that candidate's own diameter and wall at the arm (both walls "
+                                 "inside a slip-joint lap). Set the bracket type and plates in Tab 8 "
+                                 "and click Update there.")
+                if _ac6:
+                    st.dataframe(pd.DataFrame([{
+                        "Item": r_.label, "From top (ft)": round(r_.from_top, 2),
+                        "Above GL (ft)": round(_L6.agl_of(r_.from_top), 2),
+                        "w vang outer (in)": r_.w_vang_outer, "c (in)": r_.c} for r_ in _ac6]),
+                        width="stretch", hide_index=True)
+                else:
+                    st.caption("No arm connections checked yet: set a bracket type in Tab 8 · Pole View "
+                               "and click Update there. With no rows, this changes nothing.")
+                for e_ in _ac6_err:
+                    st.warning(f"Not enforced — {e_}")
                 st.markdown("**Special: custom shaft layout**")
                 from custom_layout import default_from_spec as _cs_def
                 _cs6 = st.session_state.get(f"cs_{os.path.basename(tmp_path)}") or _cs_def(spec6)
@@ -1521,7 +1626,8 @@ with tab6:
                     max_evaluations=int(S.o_max_evals),
                     coarse_len_values=_coarse6,
                     bp_rules=_bp_rules(p6, S) if S.o_bp_on else None,
-                    keepout=(_ko6 if S.get("o_ko_on") else []))
+                    keepout=(_ko6 if S.get("o_ko_on") else []),
+                    arm_fit=(_ac6 if S.get("o_ac_on") else []))
                 if S.get("o_fixn_on"):
                     C6.n_segments_fixed = int(S.o_fixn)
                     C6.max_segments = max(C6.max_segments, int(S.o_fixn))
@@ -1627,6 +1733,10 @@ with tab6:
                 elif win is None:
                     st.error("No design satisfied all constraints and load cases. "
                              "Widen the diameter / thickness / taper ranges and re-run.")
+                    if getattr(C6, "arm_fit", None):
+                        st.warning("Arm connection width fit was enforced: the pole must be at least "
+                                   "the 'AF needed' of Tab 8 at every checked arm. Raise the tip / "
+                                   "diameter range, or review the bracket plates in Tab 8.")
                     if getattr(C6, "keepout", None):
                         st.warning("Bracket / vang clearances were enforced. They may leave no room "
                                    "for slip joints: each slip joint needs a free stretch of pole about "
@@ -1678,6 +1788,22 @@ with tab6:
                             st.caption("Slip joints of this design (from top): " + ", ".join(
                                 f"#{j_.no} {j_.top_from_top:.2f}–{j_.bot_from_top:.2f}"
                                 for j_ in _Lw.slip_joints))
+                    if getattr(C6, "arm_fit", None):
+                        from arm_connection import check_all as _ac_chk
+                        _arw = [r_ for r_ in _ac_chk(ac_inputs(tmp_path), win.spec) if r_.ok is not None]
+                        _anb = sum(r_.ok is False for r_ in _arw)
+                        (st.success if _anb == 0 else st.error)(
+                            f"Arm connection width fit enforced ({len(C6.arm_fit)} arms): "
+                            + ("every thru-vang fits the recommended design." if _anb == 0
+                               else f"{_anb} arm(s) fail — please report this."))
+                        with st.expander("Arm connection width fit of the recommended design"):
+                            st.dataframe(pd.DataFrame([{
+                                "Item": r_.inp.label, "From top (ft)": r_.inp.from_top,
+                                "Pole section": r_.sec.tube, "Pole AF (in)": r_.sec.d_af,
+                                "Wall (in)": r_.sec.t_eff, "AF needed (in)": r_.d_min,
+                                "Margin (in)": r_.margin,
+                                "Result": "✓ OK" if r_.ok else "✗ " + r_.reason} for r_ in _arw]).round(3),
+                                width="stretch", hide_index=True)
                     with st.expander("What limits this design (rules at or near their limit)"):
                         from pole_layout import build_layout as _blb
                         _Lb = _blb(win.spec)
@@ -1703,6 +1829,13 @@ with tab6:
                             m_ = min(tb_["length"] - lo_, hi_ - tb_["length"])
                             _lim(f"Tube {tb_['tube_no']} length" + (" (bottom)" if last_ else ""),
                                  f"{tb_['length']:.2f} ft", f"{lo_:g}–{hi_:g} ft", m_, "ft", 0.25)
+                        if getattr(C6, "arm_fit", None):
+                            from arm_connection import section_at as _ac_sec, d_af_min as _ac_dmin
+                            for r_ in C6.arm_fit:
+                                sc_ = _ac_sec(win.spec, r_.from_top)
+                                need_ = _ac_dmin(r_.w_vang_outer, sc_.t_eff, r_.c)
+                                _lim(f"{r_.label} thru-vang width", f"{sc_.d_af:.2f} in AF",
+                                     f"≥ {need_:.2f} in", sc_.d_af - need_, "in", 0.25)
                         if getattr(C6, "keepout", None):
                             from keepout import all_joints as _ajb, check as _kcb
                             for r_ in _kcb(C6.keepout, _ajb(_Lb)):
@@ -2477,13 +2610,125 @@ with tab8:
                 "Result": {True: "✓ OK", False: "✗ " + r_.reason, None: "not checked"}[r_.ok],
             } for r_ in res8]).round(2), width="stretch", hide_index=True)
 
+            # ---- arm connections: thru-vang width fit -----------------------
+            from arm_connection import (BRACKET_TYPES, BEND_TYPES, ORIENTATIONS, DEFAULT_NOTE,
+                                        check_all as _ac_check)
+            st.subheader("Arm connections — thru-vang width fit")
+            st.caption(
+                "One row per davit arm from the XML. Pick **Bent** or **3-piece** to check a row (None = "
+                "not checked). The thru-vangs pass through the pole, so the pole across flats at the "
+                "arm must be at least **w_vang_outer + 2 × (wall + c)** — the Arm Connection Design "
+                "Mathcad sheets (bent v2.0.2, 3-piece v1.0.6). Wall and diameter are the actual tube's "
+                "at that elevation; inside a slip-joint lap both walls count. Bent needs t arm, "
+                "t bracket and bend; 3-piece needs t legs (t face is only checked against the "
+                "t legs ≥ t face − 3/4 in note). Bolts are optional: they set the vang height. "
+                "Width fit only — bolt, vang, bracket and weld strength are not checked yet. "
+                "**Edits apply when you click Update.**")
+            ac_ver = f"ac_ver_{fkey}"
+            ac_canon = ac_table(L8, tmp_path, p8)
+            if ac_canon.empty:
+                st.info("No davit arms on pole attachments in this XML.")
+            else:
+                ac_show = ac_canon.copy()
+                ac_show.insert(4, ecol, (L8.agl_height - ac_show["from_top"]) if from_gl
+                               else ac_show["from_top"])
+                ac_show = ac_show.drop(columns=["from_top"])
+                st.session_state.setdefault("ac_c_bent", 1.0)
+                st.session_state.setdefault("ac_c_3pc", 1.5)
+                st.session_state.setdefault(f"ac_hmode_{fkey}", AC_HMODES[0])
+                num = lambda **kw: st.column_config.NumberColumn(format="%.4g", min_value=0.0, **kw)
+                with st.form(f"ac_form_{fkey}"):
+                    g1 = st.columns([1, 1, 2])
+                    g1[0].number_input("Clearance c, bent (in)", min_value=0.0, step=0.25,
+                                       key="ac_c_bent", help=DEFAULT_NOTE + " A value in a row's "
+                                       "'Clearance c' column overrides this for that row.")
+                    g1[1].number_input("Clearance c, 3-piece (in)", min_value=0.0, step=0.25,
+                                       key="ac_c_3pc", help=DEFAULT_NOTE)
+                    g1[2].radio("Bracket / vang height used by the slip-joint clearance check",
+                                AC_HMODES, key=f"ac_hmode_{fkey}",
+                                help="Calculated: vang height from the bolts (2 × outermost bolt offset "
+                                     "+ 2 × edge distance, at least arm AF + 2 × max(t arm, 0.5 in)); "
+                                     "3-piece uses its face height. Replaces the typed height of the row "
+                                     "with the same Item above. Rows without bolts keep the typed height.")
+                    ac_ed = st.data_editor(
+                        ac_show, num_rows="fixed", hide_index=True, width="stretch",
+                        key=f"ac_editor_{fkey}_{st.session_state.get(ac_ver, 0)}",
+                        column_config={
+                            "Item": st.column_config.TextColumn(disabled=True),
+                            "Attach": st.column_config.TextColumn(disabled=True),
+                            "Arm": st.column_config.TextColumn(disabled=True),
+                            ecol: st.column_config.NumberColumn(format="%.2f", disabled=True),
+                            "Azimuth (deg)": st.column_config.NumberColumn(format="%.1f", disabled=True),
+                            "Bracket type": st.column_config.SelectboxColumn(options=BRACKET_TYPES,
+                                                                              required=True),
+                            "Arm AF (in)": num(help="Arm base across flats. From the XML davit outer "
+                                                    "diameter (taken as across flats) — check it."),
+                            "Arm flats": st.column_config.NumberColumn(min_value=4, max_value=12, step=1),
+                            "Orientation": st.column_config.SelectboxColumn(
+                                options=ORIENTATIONS, required=True,
+                                help="F-F uses the arm AF; P-P uses its corner-to-corner width."),
+                            "t arm (in)": num(help="From the XML davit property"),
+                            "t bracket (in)": num(help="Bent bracket plate (= vang thickness)"),
+                            "Bend": st.column_config.SelectboxColumn(options=BEND_TYPES, required=True),
+                            "Vang reduction (in)": num(help="Bent only: w_vang_red — arm shaft welds on "
+                                                            "the bracket radius. Vang width may not drop "
+                                                            "below the arm AF."),
+                            "t legs (in)": num(help="3-piece legs (= vang thickness)"),
+                            "t face (in)": num(help="3-piece face plate"),
+                            "Bolt d (in)": num(), "Bolts per vang": num(step=1),
+                            "Bolt spacing (in)": num(),
+                            "Clearance c (in)": num(help="Blank = the per-type setting above"),
+                            "Source": st.column_config.TextColumn(disabled=True),
+                        })
+                    ac_do = st.form_submit_button("Update arm connection check", type="primary")
+                if st.button("Reset arm table to XML", key=f"ac_reset_{fkey}"):
+                    del st.session_state[f"ac_{fkey}"]
+                    st.session_state[ac_ver] = st.session_state.get(ac_ver, 0) + 1
+                    st.rerun()
+                if ac_do:
+                    nc = ac_ed.copy()
+                    nc.insert(3, "from_top", ac_canon["from_top"].values)
+                    nc = nc.drop(columns=[ecol])[AC_COLS].reset_index(drop=True)
+                    st.session_state[f"ac_{fkey}"] = nc
+                    st.session_state[ac_ver] = st.session_state.get(ac_ver, 0) + 1
+                    st.rerun()
+
+                ac_res8 = _ac_check(ac_inputs(tmp_path), spec_v)
+                n_ac = sum(r_.ok is not None for r_ in ac_res8)
+                n_acb = sum(r_.ok is False for r_ in ac_res8)
+                if n_ac == 0:
+                    st.info("No arm connections checked yet. Set a bracket type on a row, then Update.")
+                elif n_acb:
+                    st.error(f"✗ {n_acb} of {n_ac} arm connections do not fit the pole.")
+                else:
+                    st.success(f"✓ All {n_ac} checked arm connections fit the pole.")
+                if n_ac:
+                    st.dataframe(pd.DataFrame([{
+                        "Item": r_.inp.label, "Bracket": r_.inp.bracket,
+                        "From top (ft)": r_.inp.from_top, "Above GL (ft)": L8.agl_of(r_.inp.from_top),
+                        "Pole section": r_.sec.tube if r_.sec else "—",
+                        "Pole AF (in)": r_.sec.d_af if r_.sec else None,
+                        "Wall (in)": r_.sec.t_eff if r_.sec else None,
+                        "w vang outer (in)": r_.geom.w_vang_outer if r_.geom.ok else None,
+                        "w bracket outer (in)": r_.geom.w_brkt_outer if r_.geom.ok else None,
+                        "Bend r (in)": r_.geom.rad_brkt,
+                        "c (in)": r_.inp.c,
+                        "AF needed (in)": r_.d_min, "Margin (in)": r_.margin,
+                        "Height (in)": r_.geom.height if r_.geom.ok else None,
+                        "Result": {True: "✓ OK", False: "✗ " + r_.reason}[r_.ok],
+                        "Notes": "; ".join(r_.geom.notes),
+                    } for r_ in ac_res8 if r_.ok is not None]).round(3), width="stretch",
+                        hide_index=True)
+
             # ---- one view panel: 3D (three.js / Plotly) and 2D, switched by tabs ----
             from pole_viewer import pole_viewer, scene_from, svg_viewer, fig_to_svg
             st.markdown("**Pole views**")
             vt_smooth, vt_basic, vt_2d = st.tabs(["3D · smooth (three.js)", "3D · basic (Plotly)",
                                                   "2D elevation"])
             with vt_smooth:
-                pole_viewer(scene_from(L8, res8, SB, token=fkey), height=820, key=f"pv_{fkey}")
+                pole_viewer(scene_from(L8, res8, SB, token=fkey,
+                                       conns=(ac_res8 if not ac_canon.empty else None)),
+                            height=820, key=f"pv_{fkey}")
                 st.caption("Left-drag rotate · right-drag pan · wheel zoom to cursor · double-click "
                            "a part to focus. Amber = slip joint (male top to female bottom). "
                            "See-through sleeve = clear zone (blue clear, red clash). Blue diamonds = "
