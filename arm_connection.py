@@ -12,9 +12,9 @@ outer-to-outer vang width plus a clearance and the wall on each side:
     D_AF_min = w_vang_outer + 2 * (t_pole + c)        OK if D_AF >= D_AF_min
 
 The strength checks of the sheets (bolts, vang bearing / combined stress,
-bracket bending + torsion, welds) are NOT ported yet. `ArmEndForces` and
-`arm_end_forces()` read the arm-end forces for every load case from the XML
-so those checks can be added without changing the data path.
+bracket bending + torsion, welds) and the auto-sizing live in arm_design.py
+(Tab 9 · Arm Connections); `arm_end_forces()` here reads the arm-end forces
+for every load case from the XML.
 
 Every formula below quotes the active (not disabled) region of the sheets.
 Units: in, ft, kip, ksi. Elevations are ft FROM THE POLE TOP (PoleSpec
@@ -416,9 +416,9 @@ def arm_end_forces(parsed: dict, arm_label: str) -> list[ArmEndForces]:
 
 
 def design_checks(inp: ArmConnInput, forces: list[ArmEndForces]):
-    """Full connection design (bolts, vangs, bracket, welds) for every load case.
-    Not in scope yet -- see the arm-connection-design skill for the equations."""
-    raise NotImplementedError("Full arm connection design is not implemented yet (width fit only).")
+    """Full connection design (bolts, vangs, bracket, welds) for every load case:
+    see arm_design.design() / arm_design.auto_size()."""
+    raise NotImplementedError("Use arm_design.design() / arm_design.auto_size().")
 
 
 # --------------------------------------------------------------------------
