@@ -411,6 +411,7 @@ class Optimizer:
         self.progress = progress or (lambda f, m: None)
         self.log_all = log_all
         self.log: List[dict] = []
+        self._log_best = float('inf')       # lightest screened pass logged so far
         self.cache: Dict[tuple, Optional[Evaluated]] = {}
         self._env_cache: Dict[tuple, tuple] = {}
         self.n_evals = 0
@@ -870,7 +871,7 @@ class Optimizer:
         C = self.C
         if self.bp_on and not self.bp_feasible(spec.base_diameter, spec.segments[-1].thickness):
             self.cache[key] = None
-            self._log(d, None, 'base plate infeasible')
+            self._log(d, None, 'base plate infeasible (no plate / anchor bolt layout passes)', spec=spec)
             return None, 'baseplate'
         self.n_evals += 1
         r = evaluate_candidate(spec, self.base,
@@ -902,15 +903,76 @@ class Optimizer:
             return f"strength:{g.get('tube_no', 1)}"
         return "deflection"
 
-    def _log(self, d, e, status, r=None):
+    def _log(self, d, e, status, r=None, spec=None):
+        """One row per candidate actually tried (cache hits are not repeated).
+
+        status: 'pass' / 'fail' (analysed) or a pre-check reason (rejected
+        before any analysis: geometry, taper, w/t, lengths, base plate).
+        Read live by the app while the search runs (append-only list)."""
         if not self.log_all:
             return
-        self.log.append(dict(tip=d.tip, base=d.base, tubes='/'.join('auto' if x is None else f"{x:g}" for x in d.uppers),
-                             thick='/'.join(f"{self.G[i]:g}" for i in d.ts),
-                             weight=round(e.weight, 1) if e else None,
-                             strength=round(r.max_strength, 2) if r else None,
-                             defl=round(r.max_defl_usage, 2) if (r and r.max_defl_usage) else None,
-                             status=status))
+        spec = e.spec if e is not None else spec
+        full = bool(e.verified) if e is not None else False
+        if spec is not None:
+            lay = spec.layout()
+            lens = ' / '.join(f"{tb['length']:g}" for tb in lay)
+            taper = round(spec.taper, 4)
+            n_t = len(lay)
+        else:
+            lens = ' / '.join('auto' if x is None else f"{x:g}" for x in d.uppers) + ' / rest'
+            taper = round((d.base - d.tip) / self.H, 4) if self.H else None
+            n_t = len(d.uppers) + 1
+        w = round(e.weight, 1) if e is not None else None
+        if status == 'pass':
+            result = 'Pass'
+        elif status == 'fail':
+            result = 'Fail'
+        else:
+            result = 'Rejected'
+        reason, gov = '', ''
+        tu = ''
+        if r is not None:
+            usage = r.tube_usage
+            tu = ' / '.join(f"{usage[k]:.1f}" if k in usage else '-' for k in range(1, n_t + 1))
+            s_ok = r.max_strength <= self.C.strength_limit() + 1e-9
+            if e is not None:
+                gov = f"{e.gov_check} ({e.gov_case})"
+            if result == 'Fail':
+                if not s_ok:
+                    g = r.cases[r.gov_strength_case].gov_row
+                    reason = (f"strength {r.max_strength:.1f}% > {self.C.strength_limit():.1f}% "
+                              f"(tube {g.get('tube_no', '?')}, case {r.gov_strength_case})"
+                              if r.max_strength != float('inf') else
+                              f"w/t outside Eq 5.2-9 range (case {r.gov_strength_case})")
+                else:
+                    reason = (f"deflection {r.max_defl_usage:.1f}% > {self.C.defl_limit():.1f}% "
+                              f"(case {r.gov_defl_case})")
+        if result == 'Rejected':
+            reason = str(status)
+        d_best = None
+        new_best = ''
+        if result == 'Pass' and w is not None:
+            if self._log_best < float('inf'):
+                d_best = round(w - self._log_best, 1)
+            if not full and w < self._log_best - 1e-6:
+                self._log_best = w
+                new_best = '★'
+        self.log.append({
+            '#': len(self.log) + 1,
+            'Phase': self.phase,
+            'Check': 'Full (all cases)' if full else ('Screen' if r is not None else 'Pre-check'),
+            'Top D (in)': d.tip, 'Bot D (in)': d.base, 'Taper (in/ft)': taper,
+            'Tubes': n_t, 'Tube lengths (ft)': lens,
+            'Thickness (in)': ' / '.join(f"{self.G[i]:g}" for i in d.ts),
+            'Weight (lb)': w,
+            'Strength %': (round(r.max_strength, 2) if (r and r.max_strength != float('inf')) else None),
+            'Defl %': round(r.max_defl_usage, 2) if (r and r.max_defl_usage) else None,
+            'Tube usage % (top to bottom)': tu,
+            'Result': result,
+            'Best': new_best,
+            'vs best so far (lb)': d_best,
+            'Governs / reason': reason or gov,
+        })
 
     def _defl_tube(self, d: Design) -> int:
         """Tube whose stiffening reduces tip deflection most per lb added."""

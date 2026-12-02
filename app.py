@@ -112,6 +112,57 @@ def run_candidate(path, br, shear, lap):
                               bend_radius_factor=br, shear_mode=shear,
                               lap_stiffness=lap, spacing=1.0)
 
+#: rows kept in the live "All candidates" table (the newest ones); the full
+#: log is shown after the run
+LIVE_LOG_ROWS = 20000
+LOG_COLS = {
+    "#": st.column_config.NumberColumn("#", format="%d", width="small"),
+    "Top D (in)": st.column_config.NumberColumn(format="%.2f"),
+    "Bot D (in)": st.column_config.NumberColumn(format="%.2f"),
+    "Taper (in/ft)": st.column_config.NumberColumn(format="%.4f"),
+    "Weight (lb)": st.column_config.NumberColumn(format="localized"),
+    "vs baseline (lb)": st.column_config.NumberColumn(format="%+.0f",
+        help="Candidate weight minus the seed XML shaft weight (base plate removed)"),
+    "vs baseline (%)": st.column_config.NumberColumn(format="%+.2f"),
+    "vs best so far (lb)": st.column_config.NumberColumn(format="%+.0f",
+        help="Passing candidates only: weight minus the lightest screened pass found before it"),
+    "Strength %": st.column_config.NumberColumn(format="%.1f"),
+    "Defl %": st.column_config.NumberColumn(format="%.1f"),
+    "Result": st.column_config.TextColumn(help="Pass / Fail = analysed (screening cases, or all "
+        "cases for a Full check). Rejected = failed a pre-check (taper, w/t, tube length, "
+        "thickness order, base plate) and was never analysed."),
+    "Best": st.column_config.TextColumn("★", width="small",
+        help="★ = new lightest screened passing design at the time it was tried"),
+}
+_RES_ICON = {"Pass": "✅ Pass", "Fail": "❌ Fail", "Rejected": "⛔ Rejected"}
+
+
+def cand_log_df(rows, w_base):
+    """Optimizer log rows -> display frame with weight differences vs baseline."""
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return df
+    w = pd.to_numeric(df["Weight (lb)"], errors="coerce")
+    df["Weight (lb)"] = w.round(0)
+    df.insert(df.columns.get_loc("Weight (lb)") + 1, "vs baseline (lb)", (w - w_base).round(0))
+    df.insert(df.columns.get_loc("vs baseline (lb)") + 1, "vs baseline (%)",
+              ((w / w_base - 1.0) * 100.0).round(2))
+    df["Result"] = df["Result"].map(_RES_ICON).fillna(df["Result"])
+    first = ["#", "Result", "Best", "Weight (lb)", "vs baseline (lb)", "vs baseline (%)",
+             "vs best so far (lb)", "Top D (in)", "Bot D (in)", "Taper (in/ft)", "Tubes",
+             "Tube lengths (ft)", "Thickness (in)", "Strength %", "Defl %",
+             "Tube usage % (top to bottom)", "Governs / reason"]
+    cols = [c for c in first if c in df.columns] + [c for c in df.columns if c not in first]
+    return df[cols]
+
+
+def log_counts(rows) -> str:
+    n_p = sum(1 for r in rows if r["Result"] == "Pass")
+    n_f = sum(1 for r in rows if r["Result"] == "Fail")
+    n_r = sum(1 for r in rows if r["Result"] == "Rejected")
+    return f"{len(rows):,} candidates tried · ✅ {n_p:,} pass · ❌ {n_f:,} fail · ⛔ {n_r:,} rejected before analysis"
+
+
 def show_error(e):
     st.error(f"Error: {e}")
     st.code(traceback.format_exc())
@@ -1300,7 +1351,7 @@ with tab6:
                 min_slip_above_gl=0.0, fy=65.0,
                 strength_target=100.0, defl_target=100.0, tolerance_pct=0.0,
                 fab_penalty_pct=2.0,
-                n_alternates=10, log_all=False, time_limit_min=15.0, max_evals=200000,
+                n_alternates=10, log_all=True, time_limit_min=15.0, max_evals=200000,
                 bp_on=True, ko_on=False, ac_on=True, cs_on=False, fixn_on=False, fixn=4)
             for k, v in DEF.items():
                 st.session_state.setdefault(f"o_{k}", v)
@@ -1538,7 +1589,9 @@ with tab6:
                                      "longer applies). Ignored when the custom layout is used, which "
                                      "sets the count itself.")
                 _fc[1].number_input("Shafts", min_value=1, max_value=6, step=1, key="o_fixn")
-                st.checkbox("Log every candidate tried", key="o_log_all")
+                st.checkbox("Live candidate log", key="o_log_all",
+                            help="Show every candidate in a scrollable table while the search runs "
+                                 "(pass / fail / rejected, weight vs baseline, tube usages).")
                 go_run = st.form_submit_button("▶ Run optimizer", type="primary")
 
             def _pos(txt):
@@ -1651,7 +1704,34 @@ with tab6:
                 run_hdr.subheader("Running")
                 bar = st.progress(0.0, text="Starting")
                 live = st.empty()
-                holder, last = [], [0.0]
+                holder, last, last_tbl = [], [0.0], [0.0]
+                log_on = bool(S.o_log_all)
+                log_box = st.empty()
+                if log_on:
+                  with log_box.container():
+                      st.markdown("**Candidates as they are tried** — scroll freely; the tables keep "
+                                  "your position while new rows are added at the bottom. Click a column "
+                                  "header to sort. Don't click other controls until the run finishes "
+                                  "(that restarts the app and stops the run).")
+                      log_cap = st.empty()
+                      lt_all, lt_pass = st.tabs(["All candidates (in order tried)",
+                                                 "Passing — lightest first"])
+                      with lt_all:
+                          tbl_all = st.empty()
+                      with lt_pass:
+                          tbl_pass = st.empty()
+
+                def _tables(o):
+                    rows = o.log
+                    log_cap.caption(log_counts(rows) + (
+                        f" · table shows the newest {LIVE_LOG_ROWS:,}" if len(rows) > LIVE_LOG_ROWS else ""))
+                    tbl_all.dataframe(cand_log_df(rows[-LIVE_LOG_ROWS:], w_base), height=460,
+                                      hide_index=True, width="stretch", column_config=LOG_COLS)
+                    dp = cand_log_df([r for r in rows if r["Result"] == "Pass"], w_base)
+                    if not dp.empty:
+                        dp = dp.sort_values(["Weight (lb)", "#"]).head(2000)
+                    tbl_pass.dataframe(dp, height=460, hide_index=True, width="stretch",
+                                       column_config=LOG_COLS)
 
                 def _prog(f, m):
                     bar.progress(min(max(f, 0.0), 1.0), text=m)
@@ -1674,12 +1754,17 @@ with tab6:
                                         delta_color="inverse")
                         else:
                             c[4].metric("Best weight (screened)", "—")
+                    # tables: every ~2 s (each refresh resends the rows)
+                    if log_on and _time.time() - last_tbl[0] >= 2.0:
+                        last_tbl[0] = _time.time()
+                        _tables(o)
 
                 opt_real = Optimizer(base6, spec6, C6, _prog, log_all=bool(S.o_log_all))
                 holder.append(opt_real)
                 res = opt_real.run()
-                bar.empty(); live.empty(); run_hdr.empty()
-                st.session_state["opt_result"] = dict(res=res, C=C6, log=opt_real.log, file=tmp_path)
+                bar.empty(); live.empty(); run_hdr.empty(); log_box.empty()
+                st.session_state["opt_result"] = dict(res=res, C=C6, log=opt_real.log, file=tmp_path,
+                                                      w_base=w_base)
                 st.session_state.pop("opt_pick", None)
                 st.session_state.pop("opt_pickable", None)
 
@@ -2089,8 +2174,20 @@ with tab6:
                     with st.expander("Constraint set used for this run"):
                         st.json(cons)
                 if R["log"]:
-                    with st.expander(f"Every candidate tried ({len(R['log'])})"):
-                        st.dataframe(pd.DataFrame(R["log"]), width="stretch", hide_index=True)
+                    with st.expander(f"Every candidate tried ({len(R['log']):,})"):
+                        lg = R["log"]
+                        wb = R.get("w_base") or w_base
+                        st.caption(log_counts(lg))
+                        f_ = st.radio("Show", ["All", "Pass", "Fail", "Rejected"], horizontal=True,
+                                      key="o_log_filter", label_visibility="collapsed")
+                        sel = lg if f_ == "All" else [r for r in lg if r["Result"] == f_]
+                        dl = cand_log_df(sel, wb)
+                        if f_ == "Pass" and not dl.empty:
+                            dl = dl.sort_values(["Weight (lb)", "#"])
+                        st.dataframe(dl, height=460, width="stretch", hide_index=True,
+                                     column_config=LOG_COLS)
+                        st.download_button("Candidate log (CSV)", cand_log_df(lg, wb).to_csv(index=False),
+                                           file_name="candidate_log.csv")
         except Exception as e:
             show_error(e)
 

@@ -85,6 +85,8 @@ class CaseResult:
     max_strength: float
     gov_row: dict
     defl_check: Optional[dict]
+    #: max usage % per tube_no (1 = top tube) over this case's check points
+    tube_max: Dict[int, float] = field(default_factory=dict)
 
 
 @dataclass
@@ -95,6 +97,16 @@ class CandidateResult:
     gov_strength_case: str
     max_defl_usage: Optional[float]
     gov_defl_case: Optional[str]
+
+    @property
+    def tube_usage(self) -> Dict[int, float]:
+        """Max strength usage % per tube (1 = top) over the cases checked."""
+        out: Dict[int, float] = {}
+        for c in self.cases.values():
+            for k, u in c.tube_max.items():
+                if u > out.get(k, -1.0):
+                    out[k] = u
+        return out
 
     @property
     def governing_usage(self) -> float:
@@ -129,7 +141,12 @@ def evaluate_candidate(spec: PoleSpec, base: Baseline,
             gov = dict(usage=float('inf'), note='w/t outside Eq 5.2-9 range')
         lc = base.load_cases[c]
         dc = deflection_check(r, lc.defl_check, lc.defl_limit)
-        out[c] = CaseResult(c, r, rows if keep_rows else [], gov['usage'], gov, dc)
+        tmax: Dict[int, float] = {}
+        for x in valid:
+            k = x['tube_no']
+            if x['usage'] > tmax.get(k, -1.0):
+                tmax[k] = x['usage']
+        out[c] = CaseResult(c, r, rows if keep_rows else [], gov['usage'], gov, dc, tmax)
 
     sc = max(out.values(), key=lambda x: x.max_strength)
     dcs = [x for x in out.values() if x.defl_check and x.defl_check.get('usage') is not None]
