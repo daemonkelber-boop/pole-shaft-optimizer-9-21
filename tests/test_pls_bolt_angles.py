@@ -62,3 +62,27 @@ def test_plate_fy_rule():
 def test_copy_text_60_on_axis():
     assert pls_angles_text(pls_bolt_angles(60, "on_axis")) == (
         "0\n6\n12\n18\n24\n30\n36\n42\n48\n54\n60\n66\n72\n78\n84\n90")
+
+
+def test_plate_fy_weathering():
+    from baseplate import BasePlateRules, is_weathering_texture
+    W = BasePlateRules(weathering=True)
+    assert plate_fy(4.0, W) == 50
+    assert plate_fy(4.25, W) == 46
+    assert plate_fy(4.25, BasePlateRules()) == 42
+    assert is_weathering_texture("Corten Steel")
+    assert is_weathering_texture("COR-TEN")
+    assert is_weathering_texture("Weathering Steel")
+    assert not is_weathering_texture("Galvanized Steel")
+    assert not is_weathering_texture(None)
+
+
+def test_thick_plate_thinner_when_weathering():
+    """Same thick-plate demand: 46 ksi never needs a thicker plate than 42 ksi."""
+    import math
+    from baseplate import BasePlateRules
+    b, Mg = 30.0, 6 * 1.0
+    for M in (3000.0, 6000.0, 12000.0):
+        t42 = math.sqrt(6 * M / (b * plate_fy(5, BasePlateRules())))
+        t46 = math.sqrt(6 * M / (b * plate_fy(5, BasePlateRules(weathering=True))))
+        assert t46 < t42

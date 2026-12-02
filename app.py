@@ -719,8 +719,41 @@ tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8 = st.tabs([
 
 # Base plate / anchor bolt settings: edited in Tab 7, also used by the
 # Tab 6 feasibility screen.
-for _k, _v in dict(bp_tcap=220.0, bp_fc=3.0, bp_proj=12.0).items():
+BP_FINISHES = ["Auto (from XML texture)", "Weathering / Corten (46 ksi above 4 in)",
+               "Galvanized / standard (42 ksi above 4 in)"]
+for _k, _v in dict(bp_tcap=220.0, bp_fc=3.0, bp_proj=12.0, bp_finish=BP_FINISHES[0]).items():
     st.session_state.setdefault(_k, _v)
+
+
+def xml_texture(p_) -> str:
+    """Pole texture from Steel Pole Properties (e.g. 'Galvanized Steel', 'Corten Steel')."""
+    for inst in p_['tables'].get('steel_pole_properties', []):
+        for r_ in inst['rows']:
+            v = r_.get('texture')
+            v = v.get('value') if isinstance(v, dict) else v
+            if v:
+                return str(v).strip()
+    return ""
+
+
+def bp_weathering(p_) -> tuple:
+    """(weathering?, how it was decided) for the plate Fy rule."""
+    from baseplate import is_weathering_texture
+    f_ = st.session_state.get("bp_finish", BP_FINISHES[0])
+    tex = xml_texture(p_)
+    if f_ == BP_FINISHES[1]:
+        return True, "set by user"
+    if f_ == BP_FINISHES[2]:
+        return False, "set by user"
+    w_ = is_weathering_texture(tex)
+    return w_, (f"XML texture '{tex}'" if tex else "no texture in the XML -> standard")
+
+
+def bp_fy_note(p_) -> str:
+    w_, how = bp_weathering(p_)
+    return (f"Base plate Fy: 50 ksi for t ≤ 4 in; **{46 if w_ else 42} ksi above 4 in** "
+            f"({'weathering / Corten' if w_ else 'standard'} finish — {how}).")
+
 
 def bp_rules_from_state(p_, target=100.0):
     """BasePlateRules from the Tab 7 settings; bolt orientation from the XML."""
@@ -731,7 +764,8 @@ def bp_rules_from_state(p_, target=100.0):
     S_ = st.session_state
     return BasePlateRules(tension_cap=float(S_.bp_tcap), start_deg=start,
                           fc_ksi=float(S_.bp_fc) or None,
-                          projection_in=float(S_.bp_proj) or None, target=target)
+                          projection_in=float(S_.bp_proj) or None, target=target,
+                          weathering=bp_weathering(p_)[0])
 
 # ── TAB 1: XML PARSER ──────────────────────────────────────────────────────
 with tab1:
@@ -1515,6 +1549,7 @@ with tab6:
                                  "tube or moves to a larger base when needed. Uses the Tab 7 settings and "
                                  "the baseline base reactions; every reported design is then re-checked "
                                  "with its own reactions. Compare plate options in Tab 7.")
+                st.caption(bp_fy_note(p6) + " Change the finish in Tab 7.")
                 st.markdown("**Special: bracket / vang clearance to slip joints**")
                 from pole_layout import build_layout as _bl6
                 _L6 = _bl6(spec6, base6, p6)
@@ -2275,6 +2310,12 @@ Re-verify the chosen layout in PLS-POLE.
                                   help="Development length, ASCE 48-19 Eq. 9.3-5. 0 = bolt weight not computed.")
                 c[3].number_input("Bolt projection (in)", key="bp_proj", min_value=0.0, step=1.0,
                                   help="Above top of concrete. Bolt length = development length + projection.")
+                st.selectbox("Plate steel finish", BP_FINISHES, key="bp_finish",
+                             help="Plates thicker than 4 in: 42 ksi standard, 46 ksi for weathering "
+                                  "(Corten) finish. Auto reads the pole texture in the XML (Steel Pole "
+                                  "Properties); a texture containing 'Corten' or 'weathering' selects 46 ksi. "
+                                  "Also used by the Tab 6 base plate screen.")
+                st.caption(bp_fy_note(p7))
                 RR = bp_rules_from_state(p7, target=float(S.bp_target))
 
                 out = size_baseplate(D_af, bot.thickness, bot.fy, base_reactions(cr7.cases), RR,

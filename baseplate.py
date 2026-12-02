@@ -24,6 +24,9 @@ bend-line rows, 84 load cases x 12 bend lines; bolt moment sum within
   * P for the check = shaft axial force at the base, EXCLUDING the base
     plate weight (PLS vertical_load = support reaction - plate weight).
 
+PLATE Fy: 50 ksi for t <= 4 in; 42 ksi above 4 in, or 46 ksi above 4 in
+for a weathering (Corten) finish -- detected from the XML pole texture.
+
 USER RULES (Jainesh, from his check workbook)
   * dBC  = D_AP + 2*t_pole + nut point-to-point + 1.0 in, rounded UP to
            0.5 in;  D_AP = D_AF / cos(15 deg); t_pole = wall at the plate.
@@ -94,6 +97,13 @@ class BasePlateRules:
     spacing_factor: float = 2.67    # min chord spacing = factor * d
     n_step: int = 4                 # bolt counts: multiples of this
     start_deg: float = 0.0          # bolt 1 angle (from the XML)
+    # plate yield: fy_thin for t <= t_fy_break, fy_thick above it;
+    # weathering (Corten) finish allows fy_thick_weathering (46 ksi) above it
+    fy_thin: float = 50.0
+    fy_thick: float = 42.0
+    fy_thick_weathering: float = 46.0
+    t_fy_break: float = 4.0
+    weathering: bool = False        # set from the XML pole texture (Corten) or the user
     # plate
     t_min: float = 1.5
     t_step: float = 0.25
@@ -121,8 +131,23 @@ class BasePlateRules:
         return self.spacing_factor * self.bolt_d
 
 
-def plate_fy(t: float) -> float:
-    return 50.0 if t <= 4.0 + 1e-9 else 42.0
+def plate_fy(t: float, R: Optional["BasePlateRules"] = None) -> float:
+    """Plate Fy (ksi): 50 for t <= 4 in; above 4 in 42 ksi, or 46 ksi for a
+    weathering (Corten) finish (R.weathering)."""
+    if R is None:
+        R = BasePlateRules()
+    if t <= R.t_fy_break + 1e-9:
+        return R.fy_thin
+    return R.fy_thick_weathering if R.weathering else R.fy_thick
+
+
+WEATHERING_KEYS = ("corten", "cor-ten", "cor ten", "weathering")
+
+
+def is_weathering_texture(texture) -> bool:
+    """True when a PLS-POLE texture string names weathering steel (e.g. 'Corten Steel')."""
+    t = str(texture or "").lower()
+    return any(k in t for k in WEATHERING_KEYS)
 
 
 def _ceil_to(x, inc):
@@ -205,7 +230,7 @@ def plate_check(n, bc, D_af, t, P, Mx, My, R: BasePlateRules):
     BL = bolt_loads(n, bc, P, Mx, My, R)
     Msum = np.abs(BL) @ wedge_matrix(n, bc, D_af, R).T          # in-k
     b = D_af * math.tan(math.radians(HALF_WEDGE))
-    usage = 6.0 * Msum / (b * t * t) / plate_fy(t) * 100.0
+    usage = 6.0 * Msum / (b * t * t) / plate_fy(t, R) * 100.0
     return usage, Msum, BL, b
 
 
@@ -271,15 +296,17 @@ def size_baseplate(D_af: float, t_pole: float, Fy_pole: float, reactions: dict,
             rejected.append((n, f"anchor bolts {ab['usage']:.1f}%")); continue
         Msum = (np.abs(BL) @ wedge_matrix(n, bc, D_af, R).T)
         Mg = float(Msum.max())
-        t = max(R.t_min, _ceil_to(math.sqrt(6 * Mg / (b * 50.0 * R.target / 100)), R.t_step))
-        if t > 4.0 + 1e-9:
-            t = max(4.0 + R.t_step, _ceil_to(math.sqrt(6 * Mg / (b * 42.0 * R.target / 100)), R.t_step))
-        u = 6 * Mg / (b * t * t) / plate_fy(t) * 100
+        fy_lo, fy_hi = plate_fy(R.t_fy_break, R), plate_fy(R.t_fy_break + R.t_step, R)
+        t = max(R.t_min, _ceil_to(math.sqrt(6 * Mg / (b * fy_lo * R.target / 100)), R.t_step))
+        if t > R.t_fy_break + 1e-9:
+            t = max(R.t_fy_break + R.t_step,
+                    _ceil_to(math.sqrt(6 * Mg / (b * fy_hi * R.target / 100)), R.t_step))
+        u = 6 * Mg / (b * t * t) / plate_fy(t, R) * 100
         i, k = np.unravel_index(int(np.argmax(Msum)), Msum.shape)
         plate_wt = math.pi / 4 * (od ** 2 - hole ** 2 - n * R.bolt_d ** 2) * t * RHO_PCF / 1728
         L = bolt_length(max(ab['T_max'], ab['C_max']), R, spacing)
         bolt_wt = None if L is None else n * R.Ag * L * RHO_PCF / 1728
-        rows.append(dict(n=n, t=t, Fy=plate_fy(t), plate_usage=u,
+        rows.append(dict(n=n, t=t, Fy=plate_fy(t, R), plate_usage=u,
                          plate_case=reactions['names'][i], bend_line=int(k) + 1,
                          bolt_usage=ab['usage'], T_max=ab['T_max'], C_max=ab['C_max'],
                          u_tension=ab['u_tension'], u_compression=ab['u_compression'],
