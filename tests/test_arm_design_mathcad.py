@@ -275,3 +275,38 @@ def test_matches_mathcad_sheet(name):
     bad = {k: (v, s["results"][k]) for k, v in app.items()
            if abs(v - s["results"][k]) > 1e-6 + 1e-6 * abs(s["results"][k])}
     assert not bad, bad
+
+
+def test_matches_3piece_sheet_27ft_c2_broken():
+    """27ft_Arm_Connection_Design_3PIECE_BRKT_v1.0.6 (C2, Load_Case_control = 2,
+    Deadend/Broken = the C2_ARM Origin row of 5c BROKEN PHASE C2 (-T)).
+    Bolt usage differs by decision: sheet A325 F_u 105 ksi at 1-1/2 in, app 120."""
+    D = 34 + 0.22819 * 35
+    inp = ArmConnInput("C2", 35, "3-piece", d_arm_af=22, arm_flats=8, orientation="F-F", t_arm=0.25,
+                       t_legs=1.0, t_face=1.75)
+    z = Sizes(1.5, 6, 4.0, "A325", t_legs=1.0, t_face=1.75)
+    S = DesignSettings(finish="W")
+    F = ForceSet.from_list([ArmEndForces("Broken", "ARM", 73.94, 473.76, 33.3, 1.22, 4.72, 29.3)], S)
+    r = design(inp, z, F, PoleSection(D, 0.3125, "tube 1", False),
+               lambda _: PoleSection(D, 0.3125, "tube 1", False), S, sides=2)
+    st, g = r.steps, r.geo
+    app = {"v_res": st["V"][0], "L_c": st["Lc"][0], "L_e_design": g["L_e"], "h_vang": g["h_vang"],
+           "f_br": st["f_br"][0], "f_comb_vang": st["f_vang"][0], "Vang_Usage_Ratio": r.usage["vang"][0] / 100,
+           "h_brkt_face": g["h_face"], "w_brkt_face": g["w_face"], "f_y_bending_brkt": st["f_b"][0],
+           "f_ax_brkt": st["f_axb"][0], "T_a": st["T_a"][0], "τ_max": st["tau"][0],
+           "f_comb_brkt": st["f_brk"][0], "Brkt_Usage_Ratio": r.usage["bracket"][0] / 100,
+           "L_vang": g["vang_length"], "WT_vangs": r.weights["vangs"], "ecc_pole_brkt": g["ecc_pole_brkt"],
+           "f_r_vang_weld": st["fr_v"][0], "w": st["need_v"][0], "Thru_Vang_weld_min_size": r.welds["vang_pole"],
+           "throat_brkt_calc": st["need_E"][0], "E_weld_min_size": r.welds["arm_E"],
+           "WT_brkt": (r.weights["legs"] + r.weights["face"]) / 2, "bolt_shear_stress": st["f_v"][0]}
+    ref = {"v_res": 62.04356282406435, "L_c": 0.43285889093833785, "L_e_design": 2, "h_vang": 24,
+           "f_br": 41.41299583426356, "f_comb_vang": 16.51978272733545, "Vang_Usage_Ratio": 0.28238944833052054,
+           "h_brkt_face": 26, "w_brkt_face": 26.125, "f_y_bending_brkt": 21.31711825017089,
+           "f_ax_brkt": 0.02001367053998633, "T_a": 166.365, "τ_max": 6.2680690737833595,
+           "f_comb_brkt": 24.240839760100503, "Brkt_Usage_Ratio": 0.48481679520201004, "L_vang": 52,
+           "WT_vangs": 707.76576, "ecc_pole_brkt": 6.875, "f_r_vang_weld": 12.007831356250202,
+           "w": 0.4504413251644019, "Thru_Vang_weld_min_size": 0.5, "throat_brkt_calc": 0.3638186021689114,
+           "E_weld_min_size": 0.3125, "WT_brkt": 403.41726750000004, "bolt_shear_stress": 35.10947452615963}
+    bad = {k: (app[k], v) for k, v in ref.items() if abs(app[k] - v) > 1e-6 + 1e-6 * abs(v)}
+    assert not bad, bad
+    assert not r.arm_weld_ok                     # 0.364 in needed > 5/16 in (sheet prints 5/16)

@@ -96,10 +96,14 @@ FUTURE_REVIEW = [
     ("Pole section at the arm",
      "Sheet: one taper from the pole top and one t_pole. App: actual tube AF and wall at the arm "
      "(including slip-joint laps)."),
-    ("3-piece bracket not verified",
-     "No solved 3-piece sheet (v1.0.6) has been compared yet; its geometry follows the skill notes and "
-     "the stress checks reuse the bent sheet's structure with the face plate. Fillet vang weld per "
-     "the notes; eccentricity uses the legs."),
+    ("A325 strength on the 3-piece sheet",
+     "The 3-piece sheet (v1.0.6) still uses A325 81/105 ksi above 1 in; the app uses the published "
+     "92/120 ksi (decision 2026-12-03), so bolt usages are lower than the sheet for 1-1/8 to 1-1/2 in "
+     "bolts (27ft C2 sheet: shear 74.3% sheet vs 65.0% app). Update the sheet's Bolt_capacity table."),
+    ("3-piece verified on one sheet only",
+     "3-piece checked against 27ft_Arm_Connection_Design_3PIECE_BRKT_v1.0.6 (C2, Deadend/Broken case) -- "
+     "every value matches except the bolt strength above. The fillet vang weld, face size and "
+     "bracket bending follow that sheet."),
     ("3-piece stiffener",
      "Not designed (not used at the moment) -- flag only."),
     ("Bolt weight in auto-size",
@@ -430,13 +434,13 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
     else:
         fil = max(2.0, 2 * (0.5 * z.t_legs + 5.0 / 16))
         h_b, t_b, fy_b, w_b = ceil_to(h + fil, 0.125), z.t_face, kfy, g.w_face
-        a = max((w - d_arm) / 2.0, 0.05 * d_arm)
+        a = max((w - d_arm) / 2.0, 0.05 * d_arm)     # v1.0.6: load point >= 5% d_arm
         L2A = Le
-        L2B = ceil_to(Le + 0.5 * z.t_legs + 5.0 / 16, 0.125)
+        L2B = ceil_to(Le + 0.5 * z.t_legs + 5.0 / 16, 0.125)   # max(Weld_tol, w_stiffener = 0)
         L_drafting = None
-        L_brkt = L2A + L2B + z.t_face + 0.75
+        L_brkt = L2A + L2B                              # v1.0.6 (no face + 3/4 in as in v2.0.2)
     L = g.w_brkt_inner
-    b = L - a
+    b = L - (w - d_arm) / 2.0                           # both sheets: b = w_brkt_inner - ecc
     I_xb = w_b * t_b ** 3 / 12
     Pb = F.Mh / d_arm
     Mb = np.maximum(Pb * a * b * b / L ** 2, Pb * a * a * b / L ** 2)

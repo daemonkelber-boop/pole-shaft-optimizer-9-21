@@ -15,9 +15,10 @@ Items kept as the Mathcad sheet (or as noted) for now, to be looked at later. Th
 9. **Bent bracket thickness above 1-1/4 in** — Sheet note says to use a 3-piece bracket above 1-1/4 in, but your conductor-arm sheets use 1-1/2 in bent brackets (Hot bend table goes to 2 in). The app allows bent up to 2 in.
 10. **Vang length elevation** — Sheet sizes every vang of a type with the pole AF at the BOTTOM arm (Elev_arm_bot). The app uses the pole AF at the bottom of each vang (shorter, lighter vangs for upper arms).
 11. **Pole section at the arm** — Sheet: one taper from the pole top and one t_pole. App: actual tube AF and wall at the arm (including slip-joint laps).
-12. **3-piece bracket not verified** — No solved 3-piece sheet (v1.0.6) has been compared yet; its geometry follows the skill notes and the stress checks reuse the bent sheet's structure with the face plate. Fillet vang weld per the notes; eccentricity uses the legs.
-13. **3-piece stiffener** — Not designed (not used at the moment) -- flag only.
-14. **Bolt weight in auto-size** — Auto-size ranks by vang + bracket steel; bolts are not weighed.
+12. **A325 strength on the 3-piece sheet** — The 3-piece sheet (v1.0.6) still uses A325 81/105 ksi above 1 in; the app uses the published 92/120 ksi (decision 2026-12-03), so bolt usages are lower than the sheet for 1-1/8 to 1-1/2 in bolts (27ft C2 sheet: shear 74.3% sheet vs 65.0% app). Update the sheet's Bolt_capacity table.
+13. **3-piece verified on one sheet only** — 3-piece checked against 27ft_Arm_Connection_Design_3PIECE_BRKT_v1.0.6 (C2, Deadend/Broken case) -- every value matches except the bolt strength above. The fillet vang weld, face size and bracket bending follow that sheet.
+14. **3-piece stiffener** — Not designed (not used at the moment) -- flag only.
+15. **Bolt weight in auto-size** — Auto-size ranks by vang + bracket steel; bolts are not weighed.
 
 ## Decisions already made (2026-12-03, not for review)
 
@@ -25,7 +26,8 @@ Items kept as the Mathcad sheet (or as noted) for now, to be looked at later. Th
 - A325 bolts: published ASTM F3125 strengths 92/120 ksi for 1/2–1-1/2 in on both bracket types; A354 BC 109/125 ksi to 2-1/2 in, 99/115 above.
 - Vang bearing: as the Mathcad sheet (check 1.65 Fy) — see item 1.
 - Weathering plate > 4 in: A588 Gr46, 46/67 ksi (bracket / vang plates and base plates).
-- Vang-to-pole weld and bracket stress terms: as the bent sheet (verified line by line on SW_ARM_9.5, COND_ARM_23.25, COND_ARM_27; tests/test_arm_design_mathcad.py).
+- Vang-to-pole weld and bracket stress terms: as the sheets (bent verified line by line on SW_ARM_9.5, COND_ARM_23.25, COND_ARM_27; 3-piece on 27ft C2 broken case; tests/test_arm_design_mathcad.py).
+- Arm-end forces: the arm's own Origin row (C2_ARM at joint C2_BRKT:T), not the bracket stub (C2_BRKT) rows.
 - No doubler check for 3-piece (no provision in that sheet) — see item 8.
 - Auto-size: vang / bracket / legs / face not below 5/8 in; the bolt group may set the bracket (vang) height when that gives the lighter design; A325 and A354 BC are both searched.
 - Arm base AF: from the XML davit (the 26 in on the COND_ARM sheets was a typo; 22 in is correct).
