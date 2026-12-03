@@ -29,7 +29,7 @@ Items kept as the Mathcad sheet (or as noted) for now, to be looked at later. Th
 - Weathering plate > 4 in: A588 Gr46, 46/67 ksi (bracket / vang plates and base plates).
 - Vang-to-pole weld and bracket stress terms: as the sheets (bent verified line by line on SW_ARM_9.5, COND_ARM_23.25, COND_ARM_27; 3-piece on 27ft C2 broken case; tests/test_arm_design_mathcad.py).
 - Arm-end forces: the arm's own Origin row (C2_ARM at joint C2_BRKT:T), not the bracket stub (C2_BRKT) rows.
-- No doubler check for 3-piece (no provision in that sheet) — see item 8.
+- No doubler check for 3-piece (no provision in that sheet) — see item 9.
 - Auto-size: vang / bracket / legs / face not below 5/8 in; the bolt group may set the bracket (vang) height when that gives the lighter design; A325 and A354 BC are both searched.
 - Arm base AF: from the XML davit (the 26 in on the COND_ARM sheets was a typo; 22 in is correct).
 - Vang sides (No_circuits): 2-sided by default.
