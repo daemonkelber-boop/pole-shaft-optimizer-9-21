@@ -15,8 +15,8 @@ notes -- NOT yet verified against a solved 3-piece sheet.
 Engineer decisions (2026-12-03): clearance fixed 1.0 in bent / 1.5 in
 3-piece; A325 = published 92/120 ksi (0.5-1.5 in) on both brackets; bearing
 as the sheet (check 1.65 Fy); weathering plate > 4 in = 46/67 ksi; vang /
-bracket / legs / face >= 0.625 in in auto-size; auto-size bolt group must
-not raise the vang above the arm-governed height; A354 BC in the search.
+bracket / legs / face >= 0.625 in in auto-size; bolts may set the vang
+height when lighter; A354 BC in the search; 2-sided vangs by default.
 Items to look at later: FUTURE_REVIEW (shown in Tab 9, FUTURE_REVIEW.md).
 
 Units: in, kip, ksi; XML / sheet moments in ft-k (x12 to in-k). Forces are
@@ -578,9 +578,9 @@ def auto_size(inp: ArmConnInput, F: ForceSet, sec_arm, sec_of, S: DesignSettings
     count, then the bolt size, then A325 before A354 BC.
 
     Engineer rules (2026-12-03): plates (bent bracket = vang; 3-piece legs =
-    vang, face) >= 5/8 in; the bolt group must not set the vang height
-    (2 max(sp_bolt) + 2 L_e <= the arm-governed height). The arm-to-face
-    weld is reported but not part of the search (no bracket size changes it)."""
+    vang, face) >= 5/8 in. The bolt group MAY set the vang height when that
+    gives the lighter design (the height is part of the weight ranked). The
+    arm-to-face weld is reported but not part of the search."""
     found, tried = [], 0
     if inp.bracket == "Bent":
         plates = [(t, 0.0, 0.0) for t in T_PLATES]
@@ -598,8 +598,6 @@ def auto_size(inp: ArmConnInput, F: ForceSet, sec_arm, sec_of, S: DesignSettings
                     tried += 1
                     if r.error:
                         continue
-                    if r.geo["h_vang_bolts"] > r.geo["h_vang_arm"] + _E:
-                        continue                    # bolts would set the vang height
                     if inp.bracket != "Bent" and k == 0:
                         bu = max(float(np.max(r.usage[c])) for c in GROUPS["Bolts"])
                         if bu > S.target + _E:
@@ -615,8 +613,8 @@ def auto_size(inp: ArmConnInput, F: ForceSet, sec_arm, sec_of, S: DesignSettings
         r = design(inp, z0, F, sec_arm, sec_of, S, fy_pole, sides)
         r.auto = True
         r.ok = r.ok_conn = False
-        r.notes.insert(0, f"auto-size: no passing combination in {tried} tried with plates >= 5/8 in and "
-                          "bolts within the arm-governed vang height (showing the largest plates)")
+        r.notes.insert(0, f"auto-size: no passing combination in {tried} tried with plates >= 5/8 in "
+                          "(showing the largest plates)")
         return r
     key = lambda r: (round(r.steel_weight, 1), r.sizes.n_bolts, r.sizes.d_bolt,
                      0 if r.sizes.grade == "A325" else 1)
@@ -627,6 +625,6 @@ def auto_size(inp: ArmConnInput, F: ForceSet, sec_arm, sec_of, S: DesignSettings
     return best
 
 
-def default_sides(arms_at_attach: int) -> int:
-    """Two arms on one attachment (opposite sides) -> double-sided vang."""
-    return 2 if arms_at_attach >= 2 else 1
+def default_sides(arms_at_attach: int = 2) -> int:
+    """Default No_circuits: 2-sided vangs (engineer 2026-12-03), whatever the XML shows."""
+    return 2

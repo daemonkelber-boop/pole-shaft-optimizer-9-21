@@ -60,23 +60,24 @@ def test_design_all_load_cases_and_bolt_formula():
 
 
 def test_auto_size_rules():
-    """Engineer rules: plates >= 5/8 in; bolts must not set the vang height."""
+    """Engineer rules: plates >= 5/8 in (bolts may set the vang height when lighter)."""
     S = DesignSettings()
     inp = ArmConnInput("C2", 35.0, "3-piece", d_arm_af=22, arm_flats=8, t_arm=0.25, clearance=1.5)
     r = auto_size(inp, ForceSet.from_list(_forces(), S), _sec(), _sec, S)
     if r.ok_conn:
         assert r.sizes.t_legs >= T_MIN_AUTO and r.sizes.t_face >= T_MIN_AUTO
-        assert r.geo["h_vang_bolts"] <= r.geo["h_vang_arm"] + 1e-9
-        assert r.geo["h_vang"] == r.geo["h_vang_arm"]
+        assert r.geo["h_vang"] == max(r.geo["h_vang_bolts"], r.geo["h_vang_arm"])
 
 
-def test_auto_size_reports_no_solution():
-    """Heavy broken-wire moment: no bolt group fits the arm-governed height -> clear message."""
+def test_auto_size_heavy_case_arm_weld_reported_separately():
+    """Heavy broken-wire moment: bolts may set the vang height, so a bracket is found;
+    the arm-to-face weld (not changed by bracket sizes) is reported on its own."""
     S = DesignSettings()
     inp = ArmConnInput("C2", 35.0, "3-piece", d_arm_af=22, arm_flats=8, t_arm=0.25, clearance=1.5)
     F = ForceSet.from_list([ArmEndForces("big", "ARM", -400.0, -470.0, -33.0, -1.2, 15.0, 29.3)], S)
     r = auto_size(inp, F, _sec(), _sec, S)
-    assert r.auto and not r.ok and "no passing combination" in r.notes[0]
+    assert r.auto and r.ok_conn and not r.arm_weld_ok and not r.ok
+    assert r.geo["h_vang"] >= r.geo["h_vang_arm"]
 
 
 def test_auto_size_passes_and_is_lightest_found():
@@ -98,4 +99,3 @@ def test_bent_auto_size():
     r = auto_size(inp, F, PoleSection(34.3, 0.3125, "tube 1", False),
                   lambda s: PoleSection(34.4, 0.3125, "tube 1", False), S)
     assert r.ok and r.sizes.t_brkt >= T_MIN_AUTO
-    assert r.geo["h_vang_bolts"] <= r.geo["h_vang_arm"] + 1e-9

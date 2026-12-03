@@ -2510,10 +2510,9 @@ def _ad_extras(fkey, canon):
     k = f"ad_{fkey}"
     df = st.session_state.get(k)
     if df is None or list(df["Item"]) != list(canon["Item"]):
-        per_attach = canon["Attach"].value_counts().to_dict()
         df = pd.DataFrame({"Item": canon["Item"].values, "Mode": "Auto-size", "Bolt grade": "A325",
                            "Threads in shear plane": "NO",
-                           "Vang sides": [default_sides(per_attach.get(a, 1)) for a in canon["Attach"]]})
+                           "Vang sides": [default_sides() for _ in canon["Attach"]]})
         st.session_state[k] = df
     return df
 
@@ -2720,8 +2719,9 @@ def render_arm_tab():
     st.caption("Inputs per arm, as in the Mathcad sheet (d_arm_AF, no_flats, Arm_orientation, t_arm, "
                "No_circuits = Vang sides, t_brkt, Brkt_Bend_Radius, w_vang_red, d_bolt, no_bolts, sp, "
                "Bolt_Grade, bolt_threads_inc). **Check** uses the typed sizes; **Auto-size** finds the lightest "
-               f"passing design (plates ≥ {frac(T_MIN_AUTO)} in, bolt group within the arm-governed vang "
-               "height, A325 and A354 BC; the typed bolt spacing is the minimum, never below 2.67 d). "
+               f"passing design (plates ≥ {frac(T_MIN_AUTO)} in, A325 and A354 BC; bolts may set the vang "
+               "height when that is lighter; the typed bolt spacing is the minimum, never below 2.67 d). "
+               "Vang sides default to 2. "
                f"Pole clearance c is fixed: {DEFAULT_CLEARANCE['Bent']:g} in bent, "
                f"{DEFAULT_CLEARANCE['3-piece']:g} in 3-piece. Edits apply when you click **Update**.")
     num = lambda **kw: st.column_config.NumberColumn(format="%.4g", min_value=0.0, **kw)
