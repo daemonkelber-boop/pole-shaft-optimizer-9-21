@@ -663,13 +663,11 @@ def ac_table(L, path, parsed):
 
 def ac_inputs(path):
     """ArmConnInput list from the stored table (empty list before Tab 8 builds it).
-    A blank clearance uses the per-type setting (Tab 8)."""
+    Pole clearance c is fixed per bracket type (engineer 2026-12-03): 1.0 in bent, 1.5 in 3-piece."""
     from arm_connection import ArmConnInput
     df = st.session_state.get(f"ac_{os.path.basename(path)}")
     if df is None:
         return []
-    S_ = st.session_state
-    cdef = {"Bent": float(S_.get("ac_c_bent", 1.0)), "3-piece": float(S_.get("ac_c_3pc", 1.5))}
 
     def f(v, d=0.0):
         try:
@@ -680,7 +678,6 @@ def ac_inputs(path):
     out = []
     for _, r in df.iterrows():
         bt = str(r["Bracket type"])
-        c_ = f(r["Clearance c (in)"], None)
         out.append(ArmConnInput(
             label=str(r["Item"]), from_top=f(r["from_top"]), bracket=bt,
             azimuth=f(r["Azimuth (deg)"]), d_arm_af=f(r["Arm AF (in)"]),
@@ -688,7 +685,7 @@ def ac_inputs(path):
             t_arm=f(r["t arm (in)"]), t_brkt=f(r["t bracket (in)"]), bend=str(r["Bend"]),
             vang_red=f(r["Vang reduction (in)"]), t_legs=f(r["t legs (in)"]),
             t_face=f(r["t face (in)"]),
-            clearance=(c_ if c_ is not None else cdef.get(bt, 0.0)),
+            clearance=None,
             d_bolt=f(r["Bolt d (in)"]), n_bolts=int(f(r["Bolts per vang"])),
             sp=f(r["Bolt spacing (in)"]), arm_label=str(r["Arm"])))
     return out
@@ -2501,35 +2498,54 @@ Re-verify the chosen layout in PLS-POLE.
 
 # ── TAB 8: POLE VIEW ──────────────────────────────────────────────────────
 # ── TAB 9: ARM CONNECTIONS (full design, all load cases) ───────────────────
-# Rendered BEFORE Tab 8 in code order: its Update copies the clearance
-# settings into Tab 8's widget keys, which must happen before Tab 8 draws them.
 AD_MODES = ["Auto-size", "Check"]
 AD_FINISH = ["Auto (from XML texture)", "Weathering (W)", "Galvanized (G)"]
+AD_FORCES = ["XML — every load case", "Manual — Intact + Deadend/Broken (as the Mathcad sheet)"]
+AD_FCOLS = ["M vert (ft-k)", "M horz (ft-k)", "M tors (ft-k)", "Axial (k)", "V vert (k)", "V horz (k)"]
 
 
-def _ad_extras(fkey, canon, parsed):
-    """Per-row design-only inputs (mode, bolt grade, vang sides), keyed by Item."""
+def _ad_extras(fkey, canon):
+    """Per-row design-only inputs (Mathcad: No_circuits, Bolt_Grade, bolt_threads_inc)."""
     from arm_design import default_sides
     k = f"ad_{fkey}"
     df = st.session_state.get(k)
     if df is None or list(df["Item"]) != list(canon["Item"]):
         per_attach = canon["Attach"].value_counts().to_dict()
-        df = pd.DataFrame({"Item": canon["Item"].values,
-                           "Mode": "Auto-size", "Bolt grade": "A325",
+        df = pd.DataFrame({"Item": canon["Item"].values, "Mode": "Auto-size", "Bolt grade": "A325",
+                           "Threads in shear plane": "NO",
                            "Vang sides": [default_sides(per_attach.get(a, 1)) for a in canon["Attach"]]})
+        st.session_state[k] = df
+    return df
+
+
+def _ad_manual_forces(fkey, inputs, p9):
+    """Two Mathcad load cases per arm, pre-filled from the XML: Intact = the case
+    with the largest |M vert|, Deadend/Broken = the case with the largest |M horz|."""
+    from arm_connection import arm_end_forces
+    k = f"ad_mf_{fkey}"
+    df = st.session_state.get(k)
+    labels = [i.label for i in inputs if i.checked]
+    if df is None or sorted(set(df["Item"])) != sorted(labels):
+        rows = []
+        for i in inputs:
+            if not i.checked:
+                continue
+            fl = arm_end_forces(p9, i.arm_label)
+            for case, key in (("Intact", "m_vert"), ("Deadend/Broken", "m_horz")):
+                x = max(fl, key=lambda f_: abs(getattr(f_, key))) if fl else None
+                vals = ([abs(x.m_vert), abs(x.m_horz), abs(x.m_tors), abs(x.axial), abs(x.v_vert),
+                         abs(x.v_horz)] if x else [0.0] * 6)
+                rows.append({"Item": i.label, "Case": case, **dict(zip(AD_FCOLS, vals)),
+                             "From XML case": x.load_case if x else ""})
+        df = pd.DataFrame(rows)
         st.session_state[k] = df
     return df
 
 
 def _ad_settings(S):
     from arm_design import DesignSettings
-    return DesignSettings(
-        finish=S.get("ad_finish_eff", "G"), target=float(S.get("ad_target", 100.0)),
-        threads_included=S.get("ad_threads", "Included") == "Included",
-        fexx=float(S.get("ad_fexx", 80.0)), a325_table=S.get("ad_a325", "v2.0.2"),
-        bearing_coef=float(S.get("ad_bearing", 1.65)), le_fu=S.get("ad_lefu", "bolt"),
-        arm_weld_shape=S.get("ad_armweld", "octagon"), vh_tension=bool(S.get("ad_vh", True)),
-        w_thick_46=bool(S.get("ad_w46", False)))
+    return DesignSettings(finish=S.get("ad_finish_eff", "G"), target=float(S.get("ad_target", 100.0)),
+                          fexx=float(S.get("ad_fexx", 80.0)))
 
 
 def _ad_plan_svg(R, T):
@@ -2563,7 +2579,7 @@ def _ad_plan_svg(R, T):
 
 
 def _ad_calc_md(R, i, T):
-    """Calc sheet for one load case, in Mathcad order (values at that case)."""
+    """Calc sheet for one load case, in Mathcad order and with the sheet's names."""
     from arm_design import frac
     st_, g, z, u = R.steps, R.geo, R.sizes, R.usage
     tgt = float(st.session_state.get("ad_target", 100.0))
@@ -2577,60 +2593,74 @@ def _ad_calc_md(R, i, T):
     Rw = lambda k, v: lines.append(
         f"<div style='display:flex;justify-content:space-between;gap:16px;border-bottom:1px dashed "
         f"{T['divider']};font-family:Roboto Mono,monospace;font-size:12.5px'><span>{k}</span><span>{v}</span></div>")
-    H("Sizes")
-    Rw("Bolts", f"{z.n_bolts} per vang × {frac(z.d_bolt)} in {z.grade} @ {z.sp:g} in")
-    if R.bracket == "Bent":
-        Rw("Bent bracket / vang t", f"{frac(z.t_brkt)} in")
-    else:
-        Rw("Legs (= vang) / face t", f"{frac(z.t_legs)} / {frac(z.t_face)} in")
+    H("Inputs")
+    Rw("no_bolts × d_bolt, Bolt_Grade, sp", f"{z.n_bolts} × {frac(z.d_bolt)} in {z.grade} @ {z.sp:g} in")
+    Rw("bolt_threads_inc", "YES" if z.threads else "NO")
+    Rw("t_brkt (= t_vang)" if R.bracket == "Bent" else "t_legs (= t_vang) / t_face",
+       frac(z.t_brkt) if R.bracket == "Bent" else f"{frac(z.t_legs)} / {frac(z.t_face)}")
     H("Geometry")
-    Rw("d_arm", f"{g['d_arm']:.3f} in")
+    Rw("d_arm", f"{g['d_arm']:.4g} in")
     if g.get("rad_brkt"):
         Rw("rad_brkt / e_brkt", f"{g['rad_brkt']:g} / {g['e_brkt']:.4f} in")
-    Rw("w_vang_outer / w_brkt_inner / outer", f"{g['w_vang_outer']:g} / {g['w_brkt_inner']:g} / {g['w_brkt_outer']:g} in")
+    Rw("w_brkt_outer / w_brkt_inner / w_vang_outer", f"{g['w_brkt_outer']:g} / {g['w_brkt_inner']:g} / {g['w_vang_outer']:g} in")
     if g.get("w_face"):
         Rw("w_brkt_face × h_brkt_face", f"{g['w_face']:g} × {g['h_face']:g} in")
-    Rw("L_c / L_e (design)", f"{g['L_c']:.3f} / {g['L_e']:g} in")
-    Rw("h_vang", f"{g['h_vang']:g} in")
-    Rw(f"D_min = w_vang + 2(t_pole {g['t_pole']:g} + c {g['c']:g})",
-       f"{g['d_min']:.3f} ≤ {g['pole_af']:.3f} in {'✓' if R.fit_ok else '✗'}")
+    Rw(f"dia_pole_AF_min = w_vang_outer + 2(t_pole {g['t_pole']:g} + {g['c']:g})",
+       f"{g['d_min']:.3f} ≤ {g['pole_af']:.3f} in {'OKAY' if R.fit_ok else 'CHANGE POLE TOP DIA'}")
     H("Bolts")
-    Rw("I_x = 2Σsp² / I_y = 2n(w/2)²", f"{st_['Ix_b']:.1f} / {st_['Iy_b']:.1f} in²")
-    Rw("v_z / v_y → V per bolt", f"{st_['v_z'][i]:.2f} / {st_['v_y'][i]:.2f} → {st_['V'][i]:.2f} k")
-    Rw("f_v = V / A_g  (F_v)", f"{st_['f_v'][i]:.2f} ksi ({st_['Fv']:.1f}) → {U(u['bolt_shear'][i])}")
-    Rw("f_t = T_s / A_s  (F_t)", f"{st_['f_t'][i]:.2f} ksi ({st_['Ft']:.1f}) → {U(u['bolt_tension'][i])}")
-    Rw("√(f_v²+f_t²) ≤ F_t√(1−(f_v/F_v)²)", U(u["bolt_comb"][i]))
-    H("Vangs (both)")
-    Rw(f"Bearing f_br = V/(d t) ≤ coef·F_y ({st_['vfy']:g})", f"{st_['f_br'][i]:.2f} ksi → {U(u['bearing'][i])}")
-    Rw("fa / fbx / fby", f"{st_['fa'][i]:.2f} / {st_['fbx'][i]:.2f} / {st_['fby'][i]:.2f} ksi")
-    Rw("√((fa+fbx+fby)² + 3(fvx+fvy)²) ≤ 0.9 F_y", f"{st_['f_vang'][i]:.2f} ksi → {U(u['vang'][i])}")
-    H("Bracket face")
-    Rw("P = M_horz/d_arm; M = max(Pab²/L², Pa²b/L²)", f"{st_['Pb'][i]:.2f} k; {st_['Mb'][i]:.2f} in-k (a {g['a']:.3f}, L {g['span']:g})")
-    Rw("f_b / τ (torsion)", f"{st_['f_b'][i]:.2f} / {st_['tau'][i]:.2f} ksi")
-    Rw(f"√((f_ax+f_b)² + 3(f_v+τ)²) ≤ F_y ({st_['fy_b']:g})", f"{st_['f_brk'][i]:.2f} ksi → {U(u['bracket'][i])}")
+    Rw("I_x = 2Σsp_bolt² / I_y = 2n(w/2)²", f"{st_['Ix_b']:.1f} / {st_['Iy_b']:.1f} in²")
+    Rw("v_z / v_y → v_res", f"{st_['v_z'][i]:.3f} / {st_['v_y'][i]:.3f} → {st_['V'][i]:.3f} k")
+    Rw(f"V / A_g ≤ F_v ({st_['Fv']:.1f})", f"{st_['f_v'][i]:.2f} ksi → {U(u['bolt_shear'][i])}")
+    Rw(f"T_s / A_s ≤ F_t ({st_['Ft']:.1f})", f"{st_['f_t'][i]:.2f} ksi → {U(u['bolt_tension'][i])}")
+    Rw("f_combined_bolt ≤ F_t√(1−(f_v/F_v)²)", f"{st_['f_cb'][i]:.2f} / {st_['F_tv'][i]:.2f} ksi → {U(u['bolt_comb'][i])}")
+    H("Edge distance and vang height")
+    Rw("L_c (this case) / L_e_design (all cases)", f"{st_['Lc'][i]:.4f} / {g['L_e']:g} in")
+    Rw("h_vang = max(2 max(sp_bolt) + 2 L_e, Ceil(d_arm + 2 max(t_arm, 0.5), 0.5))",
+       f"max({g['h_vang_bolts']:g}, {g['h_vang_arm']:g}) = {g['h_vang']:g} in")
+    H("Thru-vangs")
+    Rw(f"f_br = P_comb / (d t_vang) ≤ 1.65 F_y ({st_['vfy']:g})",
+       f"{st_['f_br'][i]:.2f} ksi → {U(u['bearing'][i])} (sheet ratio f_br/F_y {st_['br_sheet'][i]:.1f}%)")
+    Rw("f_ax / f_x_bending / f_y_bending", f"{st_['fa'][i]:.3f} / {st_['fbx'][i]:.3f} / {st_['fby'][i]:.4f} ksi")
+    Rw("f_x_shear / f_y_shear (VQ / It)", f"{st_['fxs'][i]:.3f} / {st_['fys'][i]:.3f} ksi")
+    Rw(f"f_comb_vang ≤ 0.9 F_y ({0.9 * st_['vfy']:.1f})", f"{st_['f_vang'][i]:.3f} ksi → {U(u['vang'][i])}")
+    H("Bracket")
+    Rw("P_couple = M_horz / d_arm; M = max(Pab²/L², Pa²b/L²)",
+       f"{st_['Pb'][i]:.3f} k; {st_['Mb'][i]:.3f} in-k (a {g['a']:.4g}, L {g['span']:g})")
+    Rw("f_y_bending_brkt / f_ax_brkt", f"{st_['f_b'][i]:.3f} / {st_['f_axb'][i]:.4f} ksi")
+    Rw(f"torsion t / T_a (no_flats_eff {g['n_eff']}) / τ_max",
+       f"{st_['tq'][i]:.3f} k / {st_['T_a'][i]:.2f} in-k / {st_['tau'][i]:.3f} ksi")
+    Rw(f"f_comb_brkt ≤ F_y ({st_['fy_b']:g})", f"{st_['f_brk'][i]:.3f} ksi → {U(u['bracket'][i])}")
     H("Welds")
-    Rw(f"Vang → pole {R.welds['vang_pole_type']}: f_r / allow",
-       f"{st_['fr_v'][i]:.2f} k/in / {st_['allow_v']:.1f} ksi → need {st_['need_v'][i]:.3f} in")
-    Rw("Vang → pole size (governing case, min by thinner part)",
-       f"{frac(R.welds['vang_pole'])} in{' · DOUBLER' if R.welds['doubler'] else ''}")
-    Rw("Arm → face TP-4: f_r / allow", f"{st_['fr_a'][i]:.2f} k/in / {st_['allow_a']:.1f} ksi → need E {st_['need_E'][i]:.3f} in")
-    Rw("Arm → face E / S (governing case)", f"{frac(R.welds['arm_E'])} / {frac(R.welds['arm_S'])} in "
-       f"{'✓' if R.arm_weld_ok else '✗ > 5/16 max'}")
+    Rw(f"Vang → pole: f_z / f_x / f_y (ecc {g['ecc_pole_brkt']:g} in)",
+       f"{st_['fz'][i]:.3f} / {st_['fx'][i]:.3f} / {st_['fy'][i]:.3f} k/in")
+    Rw(f"w = f_r / {st_['allow_v']:.1f} ksi ({R.welds['vang_pole_type']})",
+       f"{st_['need_v'][i]:.4f} in → size (all cases) {frac(R.welds['vang_pole'])} in")
+    if R.welds["doubler"]:
+        Rw("Doubler plate (weld > t_pole)", f"{frac(R.welds['doubler_t'])} in")
+    Rw("Arm → face TP-4: tension / shear", f"{st_['fte'][i]:.3f} / {float(np.hypot(st_['fsx'][i], st_['fsy'][i])):.3f} k/in")
+    Rw(f"throat = f_r / {st_['allow_a']:.1f} ksi", f"{st_['need_E'][i]:.4f} in → E / S (all cases) "
+       f"{frac(R.welds['arm_E'])} / {frac(R.welds['arm_S'])} in{'' if R.arm_weld_ok else ' ✗ calc > 5/16'}")
     return "".join(lines)
 
 
 def render_arm_tab():
     st.header("Arm Connections")
-    st.caption("Thru-vang + bent or 3-piece bracket design per the Arm Connection Design Mathcad sheets "
-               "(bent v2.0.2, 3-piece v1.0.6), checked for **every load case** in the XML. Bracket "
-               "types and the width-fit columns are shared with Tab 8 and the optimizer's arm-fit rule.")
+    from arm_design import FUTURE_REVIEW
+    with st.expander(f"⚑ Flagged for future review ({len(FUTURE_REVIEW)}) — kept as the Mathcad sheet for now"):
+        for t_, txt in FUTURE_REVIEW:
+            st.markdown(f"- **{t_}** — {txt}")
+        st.caption("Also in FUTURE_REVIEW.md in the repo.")
+    st.caption("Thru-vang + bent or 3-piece bracket design per the Arm Connection Design Mathcad sheets. The bent "
+               "bracket reproduces Arm_Connection_Design_v2.0.2 exactly (regression-tested on SW_ARM_9.5, "
+               "COND_ARM_23.25, COND_ARM_27); the 3-piece bracket follows v1.0.6 notes and is not verified yet. "
+               "**Check** a design with your own inputs (as in the sheet) or **Auto-size** the lightest one.")
     if not tmp_path:
         st.info("Upload a PLS-POLE XML file in the sidebar to begin.")
         return
-    from arm_connection import (BRACKET_TYPES, BEND_TYPES, ORIENTATIONS, DEFAULT_NOTE,
-                                section_at, arm_end_forces)
-    from arm_design import (DesignSettings, ForceSet, Sizes, design, auto_size, GROUPS, CHECKS,
-                            DECISIONS, BOLT_GRADES, frac)
+    from arm_connection import (BRACKET_TYPES, BEND_TYPES, ORIENTATIONS, DEFAULT_CLEARANCE,
+                                section_at, arm_end_forces, ArmEndForces)
+    from arm_design import (ForceSet, Sizes, design, auto_size, GROUPS, CHECKS, BOLT_GRADES, frac,
+                            T_MIN_AUTO)
     from baseplate import is_weathering_texture
     from pole_layout import build_layout
     S = st.session_state
@@ -2650,22 +2680,27 @@ def render_arm_tab():
     opts = [l_ for l_, _ in items]
     if S.get("ad_pick") not in opts:
         S["ad_pick"] = opts[-1] if len(opts) == 1 else opts[0]
-    c = st.columns(3)
+    c = st.columns(4)
     pick = c[0].selectbox("Pole design to check against", opts, key="ad_pick",
-                          help="Sets the pole across flats and wall at each vang. Arm-end forces "
-                               "always come from the XML (arms carry over unchanged).")
+                          help="Sets the pole across flats and wall at each vang.")
     e9 = dict(items)[pick]
     spec_sel = spec9 if e9 is None else e9.spec
     tex = xml_texture(p9)
     S.setdefault("ad_finish", AD_FINISH[0])
-    fin = c[1].selectbox("Finish (plate and bolt grades)", AD_FINISH, key="ad_finish")
+    fin = c[1].selectbox("Finish", AD_FINISH, key="ad_finish", help="Mathcad 'Finish' (G / W).")
     S["ad_finish_eff"] = ("W" if (fin == AD_FINISH[1] or (fin == AD_FINISH[0] and is_weathering_texture(tex)))
                           else "G")
-    c[1].caption(f"{'Weathering' if S['ad_finish_eff'] == 'W' else 'Galvanized'}"
-                 + (f" — XML texture '{tex}'" if fin == AD_FINISH[0] else " — set by user"))
+    c[1].caption(f"{'W — weathering' if S['ad_finish_eff'] == 'W' else 'G — galvanized'}"
+                 + (f" (XML texture '{tex}')" if fin == AD_FINISH[0] else " (set by user)"))
     S.setdefault("ad_target", 100.0)
-    c[2].selectbox("Usage target (%)", [100.0, 95.0, 90.0, 85.0], key="ad_target",
-                   help="Applied to every connection check and to the weld sizing.")
+    c[2].selectbox("Usage target (%)", [100.0, 95.0, 90.0, 85.0], key="ad_target")
+    S.setdefault("ad_fexx", 80.0)
+    c[3].number_input("F_EXX (ksi)", min_value=60.0, step=10.0, key="ad_fexx")
+    S.setdefault("ad_fsrc", AD_FORCES[0])
+    st.radio("Arm-end forces", AD_FORCES, key="ad_fsrc", horizontal=True,
+             help="XML: every load case at the arm base (Detailed Tubular Davit Arm Usages, Origin). "
+                  "Manual: the two load cases of the Mathcad sheet, typed below (pre-filled from the XML).")
+    manual = S.ad_fsrc == AD_FORCES[1]
 
     # ---- 2. inputs
     st.subheader("2 · Connection inputs")
@@ -2675,33 +2710,24 @@ def render_arm_tab():
         st.info("No davit arms on pole attachments in this XML (e.g. a deadend with clamps only) — "
                 "nothing to design here.")
         return
-    extras = _ad_extras(fkey, canon, p9)
+    extras = _ad_extras(fkey, canon)
     view = canon.merge(extras, on="Item", how="left")
     view.insert(4, "Elev AGL (ft)", L9.agl_height - view["from_top"])
     cols = ["Item", "Elev AGL (ft)", "Bracket type", "Mode", "Arm AF (in)", "Arm flats", "Orientation",
             "t arm (in)", "Vang sides", "t bracket (in)", "Bend", "Vang reduction (in)", "t legs (in)",
             "t face (in)", "Bolt d (in)", "Bolts per vang", "Bolt spacing (in)", "Bolt grade",
-            "Clearance c (in)"]
-    st.caption("One row per davit arm. **Auto-size** (Phase 2) finds the lightest bolts and plates that pass "
-               "every load case; **Check** uses the sizes typed in the row. Bolt spacing is used by "
-               "Auto-size as the minimum (blank = 4 in; never below 2.67 d). Edits apply when you click "
-               "**Update**.")
-    # sync the shared clearance settings into this tab's widgets (Tab 8 owns ac_c_*)
-    if not S.get("ad_form_submitted"):
-        S["ad_c_bent"] = float(S.get("ac_c_bent", 1.0))
-        S["ad_c_3pc"] = float(S.get("ac_c_3pc", 1.5))
+            "Threads in shear plane"]
+    st.caption("Inputs per arm, as in the Mathcad sheet (d_arm_AF, no_flats, Arm_orientation, t_arm, "
+               "No_circuits = Vang sides, t_brkt, Brkt_Bend_Radius, w_vang_red, d_bolt, no_bolts, sp, "
+               "Bolt_Grade, bolt_threads_inc). **Check** uses the typed sizes; **Auto-size** finds the lightest "
+               f"passing design (plates ≥ {frac(T_MIN_AUTO)} in, bolt group within the arm-governed vang "
+               "height, A325 and A354 BC; the typed bolt spacing is the minimum, never below 2.67 d). "
+               f"Pole clearance c is fixed: {DEFAULT_CLEARANCE['Bent']:g} in bent, "
+               f"{DEFAULT_CLEARANCE['3-piece']:g} in 3-piece. Edits apply when you click **Update**.")
     num = lambda **kw: st.column_config.NumberColumn(format="%.4g", min_value=0.0, **kw)
     ver = S.get(f"ac_ver_{fkey}", 0)
+    inputs0 = ac_inputs(tmp_path)
     with st.form(f"ad_form_{fkey}"):
-        g1 = st.columns(4)
-        g1[0].number_input("Clearance c, bent (in)", min_value=0.0, step=0.25, key="ad_c_bent",
-                           help=DEFAULT_NOTE + " Shared with Tab 8.")
-        g1[1].number_input("Clearance c, 3-piece (in)", min_value=0.0, step=0.25, key="ad_c_3pc")
-        S.setdefault("ad_threads", "Included")
-        g1[2].selectbox("Bolt threads in shear plane", ["Included", "Excluded"], key="ad_threads",
-                        help="Included: F_v = 0.35 F_u · Excluded: F_v = 0.45 F_u")
-        S.setdefault("ad_fexx", 80.0)
-        g1[3].number_input("Weld electrode F_EXX (ksi)", min_value=60.0, step=10.0, key="ad_fexx")
         ed = st.data_editor(
             view[cols], num_rows="fixed", hide_index=True, width="stretch",
             key=f"ad_editor_{fkey}_{ver}_{S.get('ad_ver', 0)}",
@@ -2710,60 +2736,54 @@ def render_arm_tab():
                 "Elev AGL (ft)": st.column_config.NumberColumn(format="%.2f", disabled=True),
                 "Bracket type": st.column_config.SelectboxColumn(options=BRACKET_TYPES, required=True),
                 "Mode": st.column_config.SelectboxColumn(options=AD_MODES, required=True),
-                "Arm AF (in)": num(), "Arm flats": st.column_config.NumberColumn(min_value=4, max_value=12, step=1),
+                "Arm AF (in)": num(help="d_arm_AF — arm base across flats (pre-filled from the XML davit)"),
+                "Arm flats": st.column_config.NumberColumn(min_value=4, max_value=12, step=1, help="no_flats"),
                 "Orientation": st.column_config.SelectboxColumn(options=ORIENTATIONS, required=True),
-                "t arm (in)": num(), "Vang sides": st.column_config.NumberColumn(min_value=1, max_value=2, step=1,
-                    help="1 = single-sided vang, 2 = double (arms on both sides). Default from the XML."),
-                "t bracket (in)": num(help="Bent: bracket plate = vang thickness"),
+                "t arm (in)": num(), "Vang sides": st.column_config.NumberColumn(
+                    min_value=1, max_value=2, step=1, help="No_circuits: 1 = single-sided vang, 2 = double"),
+                "t bracket (in)": num(help="t_brkt (bent) = vang thickness"),
                 "Bend": st.column_config.SelectboxColumn(options=BEND_TYPES, required=True),
-                "Vang reduction (in)": num(help="Bent only: w_vang_red"),
+                "Vang reduction (in)": num(help="w_vang_red (bent)"),
                 "t legs (in)": num(help="3-piece legs = vang thickness"), "t face (in)": num(),
-                "Bolt d (in)": num(), "Bolts per vang": num(step=1), "Bolt spacing (in)": num(),
+                "Bolt d (in)": num(), "Bolts per vang": num(step=1, help="no_bolts per vang (2-10)"),
+                "Bolt spacing (in)": num(help="sp (blank = 4 in)"),
                 "Bolt grade": st.column_config.SelectboxColumn(options=BOLT_GRADES, required=True),
-                "Clearance c (in)": num(help="Blank = the per-type setting above"),
+                "Threads in shear plane": st.column_config.SelectboxColumn(options=["NO", "YES"], required=True,
+                    help="bolt_threads_inc: NO → F_v = 0.45 F_u, YES → 0.35 F_u"),
             })
-        with st.expander("Design settings — open decisions (defaults follow the Mathcad sheets)"):
-            d1 = st.columns(3)
-            S.setdefault("ad_a325", "v2.0.2")
-            d1[0].radio("A325 strengths", ["v2.0.2", "v1.0.6"], key="ad_a325", horizontal=True,
-                        help="v2.0.2: 92/120 ksi up to 1.5 in. v1.0.6: 81/105 ksi above 1 in.")
-            S.setdefault("ad_bearing", 1.65)
-            d1[1].number_input("Vang bearing limit (× F_y)", min_value=1.0, step=0.05, key="ad_bearing",
-                               help="Sheet check 1.65 F_y; the sheet text cites 1.9 F_y (Eq. 6.2-5).")
-            S.setdefault("ad_lefu", "bolt")
-            d1[2].radio("L_c trigger P > 0.24 F_u t d uses", ["bolt", "vang"], key="ad_lefu", horizontal=True,
-                        help="Sheet uses the bolt F_u.")
-            d2 = st.columns(3)
-            S.setdefault("ad_armweld", "octagon")
-            d2[0].radio("Arm-to-face weld section", ["octagon", "actual"], key="ad_armweld", horizontal=True,
-                        help="octagon: sheet constants 0.414 / 0.438 d³ for every arm. actual: the arm's flats.")
-            S.setdefault("ad_vh", True)
-            d2[1].checkbox("V_horz as bolt tension (sheet)", key="ad_vh")
-            S.setdefault("ad_w46", False)
-            d2[2].checkbox("Weathering plate > 4 in at 46/67 ksi", key="ad_w46",
-                           help="Sheet strength table uses 42/60 although it labels the grade A588 Gr46.")
+        mf_ed = None
+        if manual:
+            st.markdown("**Manual arm-end forces** (magnitudes, as entered in the Mathcad sheet)")
+            mf = _ad_manual_forces(fkey, inputs0, p9)
+            mf_ed = st.data_editor(mf, num_rows="fixed", hide_index=True, width="stretch",
+                                   key=f"ad_mf_ed_{fkey}_{S.get('ad_mfver', 0)}",
+                                   column_config={"Item": st.column_config.TextColumn(disabled=True),
+                                                  "Case": st.column_config.TextColumn(disabled=True),
+                                                  "From XML case": st.column_config.TextColumn(disabled=True),
+                                                  **{c_: num() for c_ in AD_FCOLS}})
         go = st.form_submit_button("Update arm connection design", type="primary")
     if go:
         nc = canon.copy()
-        shared = [c_ for c_ in cols if c_ in nc.columns and c_ not in ("Item",)]
-        for c_ in shared:
-            nc[c_] = ed[c_].values
+        for c_ in cols:
+            if c_ in nc.columns and c_ != "Item":
+                nc[c_] = ed[c_].values
         S[f"ac_{fkey}"] = nc
         S[f"ac_ver_{fkey}"] = ver + 1                         # refresh Tab 8's editor
-        S[f"ad_{fkey}"] = ed[["Item", "Mode", "Bolt grade", "Vang sides"]].reset_index(drop=True)
-        S["ac_c_bent"], S["ac_c_3pc"] = float(S.ad_c_bent), float(S.ad_c_3pc)
-        S["ad_form_submitted"] = True
+        S[f"ad_{fkey}"] = ed[["Item", "Mode", "Bolt grade", "Threads in shear plane",
+                              "Vang sides"]].reset_index(drop=True)
+        if mf_ed is not None:
+            S[f"ad_mf_{fkey}"] = mf_ed.reset_index(drop=True)
         st.rerun()
-    S["ad_form_submitted"] = False
 
     # ---- compute (memoised on the inputs)
     Sx = _ad_settings(S)
     inputs = ac_inputs(tmp_path)
     ex = S[f"ad_{fkey}"].set_index("Item")
-    memo_key = repr((fkey, pick, Sx, [(i, ex.loc[i.label].to_dict()) for i in inputs]))
+    mfx = S.get(f"ad_mf_{fkey}") if manual else None
+    memo_key = repr((fkey, pick, Sx, manual, None if mfx is None else mfx.to_csv(),
+                     [(i, ex.loc[i.label].to_dict()) for i in inputs]))
     memo = S.get("ad_memo")
     if not memo or memo[0] != memo_key:
-        lay = spec_sel.layout()
         seg_fy = {f"tube {k + 1}": sg.fy for k, sg in enumerate(spec_sel.segments)}
         so = lambda s_: section_at(spec_sel, s_)
         res, skipped = [], []
@@ -2771,22 +2791,29 @@ def render_arm_tab():
             if not i.checked:
                 continue
             e_ = ex.loc[i.label]
-            F = ForceSet.from_list(arm_end_forces(p9, i.arm_label), Sx)
+            if manual:
+                sub = mfx[mfx["Item"] == i.label]
+                fl = [ArmEndForces(r_["Case"], i.arm_label, *[float(r_[c_] or 0) for c_ in AD_FCOLS])
+                      for _, r_ in sub.iterrows()]
+            else:
+                fl = arm_end_forces(p9, i.arm_label)
+            F = ForceSet.from_list(fl, Sx)
             if not len(F):
-                skipped.append(f"{i.label}: no arm-end forces in the XML for {i.arm_label}")
+                skipped.append(f"{i.label}: no arm-end forces for {i.arm_label}")
                 continue
             sec = so(i.from_top)
-            fy_p = seg_fy.get(sec.tube, min(sg.fy for sg in spec_sel.segments))
+            fy_p = seg_fy.get(sec.tube)
             sides = int(e_["Vang sides"]) if pd.notna(e_["Vang sides"]) else 1
-            grade = str(e_["Bolt grade"])
+            thr = str(e_.get("Threads in shear plane", "NO")) == "YES"
             if e_["Mode"] == "Auto-size":
-                r = auto_size(i, F, sec, so, Sx, grade=grade, sp_default=(i.sp or 4.0),
-                              fy_pole=fy_p, sides=sides)
+                r = auto_size(i, F, sec, so, Sx, sp_default=(i.sp or 4.0), fy_pole=fy_p, sides=sides,
+                              threads=thr)
             else:
-                z = Sizes(i.d_bolt, i.n_bolts, i.sp or 4.0, grade, i.t_brkt, i.t_legs, i.t_face)
+                z = Sizes(i.d_bolt, i.n_bolts, i.sp or 4.0, str(e_["Bolt grade"]), i.t_brkt, i.t_legs,
+                          i.t_face, thr)
                 if z.d_bolt <= 0 or z.n_bolts <= 0 or (i.bracket == "Bent" and z.t_brkt <= 0) or \
                         (i.bracket == "3-piece" and (z.t_legs <= 0 or z.t_face <= 0)):
-                    skipped.append(f"{i.label}: Check mode needs bolt d, bolts per vang and the plate "
+                    skipped.append(f"{i.label}: Check needs bolt d, bolts per vang and the plate "
                                    "thicknesses — or switch the row to Auto-size")
                     continue
                 r = design(i, z, F, sec, so, Sx, fy_p, sides)
@@ -2799,13 +2826,13 @@ def render_arm_tab():
         st.info("Set a **Bracket type** (Bent or 3-piece) on at least one row and click Update.")
         return
 
-    if any(r.auto for r in res):
-        if st.button("Copy auto-sized bolts and plates into the table (switch those rows to Check)",
+    if any(r.auto and r.ok_conn for r in res):
+        if st.button("Copy auto-sized bolts and plates into the table (those rows switch to Check)",
                      key="ad_apply"):
             nc = S[f"ac_{fkey}"].copy()
             exn = S[f"ad_{fkey}"].copy()
             for r in res:
-                if not r.auto or r.error:
+                if not (r.auto and r.ok_conn) or r.error:
                     continue
                 m = nc["Item"] == r.label
                 z = r.sizes
@@ -2814,14 +2841,16 @@ def render_arm_tab():
                     nc.loc[m, "t bracket (in)"] = z.t_brkt
                 else:
                     nc.loc[m, ["t legs (in)", "t face (in)"]] = [z.t_legs, z.t_face]
-                exn.loc[exn["Item"] == r.label, "Mode"] = "Check"
+                me = exn["Item"] == r.label
+                exn.loc[me, "Mode"] = "Check"
+                exn.loc[me, "Bolt grade"] = z.grade
             S[f"ac_{fkey}"] = nc
             S[f"ad_{fkey}"] = exn
             S[f"ac_ver_{fkey}"] = S.get(f"ac_ver_{fkey}", 0) + 1
             st.rerun()
 
     # ---- 3. results
-    st.subheader("3 · Results — all load cases")
+    st.subheader("3 · Results — " + ("manual Intact + Deadend/Broken" if manual else "all load cases"))
     names = res[0].names
     tgt = Sx.target
     good = [r for r in res if not r.error]
@@ -2842,7 +2871,7 @@ def render_arm_tab():
          ", ".join(r.label.split(" (")[0] for r in res if r.error or not r.ok) or None)
     if top:
         gi = int(np.argmax(top.lc_max))
-        _met(k[2], "Highest usage", f"{top.max_usage:.1f}%", f"{top.label.split(' (')[0]} · {names[gi][:30]}")
+        _met(k[2], "Highest usage", f"{top.max_usage:.1f}%", f"{top.label.split(' (')[0]} · {top.names[gi][:30]}")
     if fit_rs:
         mm = min(fit_rs, key=lambda r: r.geo["pole_af"] - r.geo["d_min"])
         _met(k[3], "Pole width fit", "All OK" if all(r.fit_ok for r in fit_rs) else "Fails",
@@ -2851,7 +2880,7 @@ def render_arm_tab():
 
     def sz(r):
         z = r.sizes
-        b = f"{z.n_bolts}×{frac(z.d_bolt)} {z.grade}"
+        b = f"{z.n_bolts}×{frac(z.d_bolt)} {z.grade}" + (" (thr. incl.)" if z.threads else "")
         p_ = f"t {frac(z.t_brkt)}" if r.bracket == "Bent" else f"legs {frac(z.t_legs)} / face {frac(z.t_face)}"
         return b, p_
     rows = []
@@ -2864,45 +2893,50 @@ def render_arm_tab():
         b, p_ = sz(r)
         rows.append({
             "Arm": r.label, "Bracket": r.bracket, "Mode": "Auto-size" if r.auto else "Check",
-            "Bolts": b, "Plates (in)": p_,
+            "Bolts": b, "Plates (in)": p_, "h_vang (in)": r.geo["h_vang"],
             "Pole AF / wall (in)": f"{r.geo['pole_af']:.2f} / {r.geo['t_pole']:g}",
             "Fit need (in)": round(r.geo["d_min"], 3),
-            "Bolts %": round(gv if gname == "Bolts" else gu["Bolts"][0], 1),
-            "Vang bearing %": round(gu["Vang bearing"][0], 1), "Vang stress %": round(gu["Vang stress"][0], 1),
-            "Bracket %": round(gu["Bracket"][0], 1),
+            "Bolts %": round(gu["Bolts"][0], 1), "Vang bearing %": round(gu["Vang bearing"][0], 1),
+            "Vang stress %": round(gu["Vang stress"][0], 1), "Bracket %": round(gu["Bracket"][0], 1),
             "Weld vang–pole": f"{frac(r.welds['vang_pole'])} {r.welds['vang_pole_type']}"
-                              + (" + doubler" if r.welds["doubler"] else ""),
+                              + (f" + {frac(r.welds['doubler_t'])} doubler" if r.welds["doubler"] else ""),
             "Weld arm–face E / S": f"{frac(r.welds['arm_E'])} / {frac(r.welds['arm_S'])}"
                                     + ("" if r.arm_weld_ok else " ✗"),
             "Steel (lb)": round(r.steel_weight),
-            "Governs": f"{gname} · {names[gidx]}",
+            "Governs": f"{gname} · {r.names[gidx]}",
             "Result": "✓ OK" if r.ok else ("✗ arm weld only" if r.ok_conn else "✗ FAIL"),
         })
     pct = lambda: st.column_config.NumberColumn(format="%.1f")
     st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch",
                  column_config={c_: pct() for c_ in ("Bolts %", "Vang bearing %", "Vang stress %", "Bracket %")})
     st.caption(f"Worst usage per check group over all {len(names)} load cases, target {tgt:g}%. Welds are "
-               "sized for the governing case (vang–pole max 3/4 in; arm–face TP-4 throat max 5/16 in). "
-               "**Auto-size** minimises vang + bracket steel, then bolt count, then bolt size; the arm–face "
-               "weld is reported but no bracket size changes it.")
+               "sized for the governing case with the sheet's size tables (vang–pole to 3/4 in, arm–face TP-4 "
+               "throat to 5/16 in); a calculated size above the table's top size is flagged ✗ (the sheet "
+               "would cap it). The arm–face weld is reported but no bracket size changes it.")
 
     # ---- 4. arm detail
     ok_res = [r for r in res if not r.error]
     if not ok_res:
         return
     st.subheader("4 · Arm detail")
-    lab = st.selectbox("Arm", [r.label for r in ok_res], key="ad_arm",
-                       index=[r.label for r in ok_res].index(top.label) if top else 0)
+    labs = [r.label for r in ok_res]
+    lab = st.selectbox("Arm", labs, key="ad_arm", index=labs.index(top.label) if top else 0)
     R = next(r for r in ok_res if r.label == lab)
     for n_ in R.notes:
         st.warning(n_)
     t_lc, t_calc, t_geo = st.tabs(["Load-case matrix", "Calc sheet (one load case)", "Geometry & sizes"])
-    F = ForceSet.from_list(arm_end_forces(p9, next(i for i in inputs if i.label == lab).arm_label),
-                           DesignSettings(abs_forces=False))
+    i_sel = next(i for i in inputs if i.label == lab)
+    if manual:
+        sub = mfx[mfx["Item"] == lab]
+        fl = [ArmEndForces(r_["Case"], i_sel.arm_label, *[float(r_[c_] or 0) for c_ in AD_FCOLS])
+              for _, r_ in sub.iterrows()]
+    else:
+        fl = arm_end_forces(p9, i_sel.arm_label)
     with t_lc:
         mx = pd.DataFrame({
-            "Load case": names, "M vert (ft-k)": F.Mv / 12, "M horz (ft-k)": F.Mh / 12,
-            "M tors (ft-k)": F.Mt / 12, "Axial (k)": F.A, "V vert (k)": F.Vv, "V horz (k)": F.Vh,
+            "Load case": R.names, "M vert (ft-k)": [x.m_vert for x in fl], "M horz (ft-k)": [x.m_horz for x in fl],
+            "M tors (ft-k)": [x.m_tors for x in fl], "Axial (k)": [x.axial for x in fl],
+            "V vert (k)": [x.v_vert for x in fl], "V horz (k)": [x.v_horz for x in fl],
             "Bolt shear": R.usage["bolt_shear"], "Bolt tension": R.usage["bolt_tension"],
             "Bolt comb.": R.usage["bolt_comb"], "Vang bearing": R.usage["bearing"],
             "Vang stress": R.usage["vang"], "Bracket": R.usage["bracket"],
@@ -2910,6 +2944,7 @@ def render_arm_tab():
         })
         mx["Max"] = R.lc_max
         mx["Result"] = np.where(mx["Max"] <= tgt + 1e-9, "✓", "✗")
+
         def colr(v):
             try:
                 v = float(v)
@@ -2919,18 +2954,18 @@ def render_arm_tab():
                     f"color:{T['warning']}" if v > 0.9 * tgt else f"color:{T['success']}")
         usage_cols = ["Bolt shear", "Bolt tension", "Bolt comb.", "Vang bearing", "Vang stress", "Bracket",
                       "Weld vang–pole (of 3/4)", "Weld arm–face (of 5/16)", "Max"]
-        sty = mx.style.format({c_: "{:.1f}" for c_ in mx.columns if c_ not in ("Load case", "Result")}) \
+        sty = mx.style.format({c_: "{:.2f}" for c_ in mx.columns if c_ not in ("Load case", "Result")}) \
                       .map(colr, subset=usage_cols)
         st.dataframe(sty, hide_index=True, width="stretch", height=min(40 + 35 * len(mx), 600))
-        st.caption("Forces at the arm base (XML, Detailed Tubular Davit Arm Usages, Origin joint), signed as in "
-                   "the XML; the checks use absolute values. Usage in %. Click a header to sort.")
+        st.caption("Forces at the arm base, signed as in the XML (manual: as typed); the checks use magnitudes. "
+                   "Usage in %. Click a header to sort.")
     with t_calc:
         gi = int(np.argmax(R.lc_max))
-        lci = st.selectbox("Load case", list(range(len(names))), index=gi, format_func=lambda j: names[j],
-                           key=f"ad_lc_{lab}")
+        lci = st.selectbox("Load case", list(range(len(R.names))), index=gi,
+                           format_func=lambda j: R.names[j], key=f"ad_lc_{lab}_{len(R.names)}")
         cc = st.columns([1.25, 1])
         cc[0].markdown(f"<div style='background:{T['bg_surface']};border:1px solid {T['border']};"
-                       f"border-radius:6px;padding:12px 16px'><b>{lab} · {names[lci]}</b>"
+                       f"border-radius:6px;padding:12px 16px'><b>{lab} · {R.names[lci]}</b>"
                        f"{_ad_calc_md(R, lci, T)}</div>", unsafe_allow_html=True)
         with cc[1]:
             st.markdown(_ad_plan_svg(R, T), unsafe_allow_html=True)
@@ -2939,33 +2974,38 @@ def render_arm_tab():
     with t_geo:
         g = R.geo
         gc = st.columns(2)
-        gtab = [("Bracket", R.bracket), ("Arm width d_arm", f"{g['d_arm']:.3f} in"),
-                ("Vang thickness", f"{frac(g['t_vang'])} in"), ("w_vang_outer", f"{g['w_vang_outer']:g} in"),
+        gtab = [("Bracket", R.bracket), ("d_arm", f"{g['d_arm']:.4g} in"),
+                ("t_vang", f"{frac(g['t_vang'])} in"), ("w_vang_outer", f"{g['w_vang_outer']:g} in"),
                 ("w_brkt_inner / outer", f"{g['w_brkt_inner']:g} / {g['w_brkt_outer']:g} in")]
         if g.get("w_face"):
-            gtab.append(("Face w × h", f"{g['w_face']:g} × {g['h_face']:g} in"))
+            gtab.append(("w_brkt_face × h_brkt_face", f"{g['w_face']:g} × {g['h_face']:g} in"))
         if g.get("rad_brkt"):
-            gtab.append(("Bend radius", f"{g['rad_brkt']:g} in"))
-        gtab += [("h_vang", f"{g['h_vang']:g} in"), ("Edge distance L_e (L_c)", f"{g['L_e']:g} in ({g['L_c']:.3f})"),
-                 ("Bolt offsets", ", ".join(f"{o:+g}" for o in g["bolt_offsets"]) + " in"),
-                 ("Pole at arm", f"{g['pole_af']:.3f} AF · {g['t_pole']:g} wall · {g['tube']}"),
+            gtab.append(("rad_brkt", f"{g['rad_brkt']:g} in"))
+        gtab += [("h_vang (bolts / arm)", f"{g['h_vang']:g} in ({g['h_vang_bolts']:g} / {g['h_vang_arm']:g})"),
+                 ("L_e_design (max L_c)", f"{g['L_e']:g} in ({g['L_c']:.3f})"),
+                 ("sp_bolt", ", ".join(f"{o:+g}" for o in g["bolt_offsets"]) + " in"),
+                 ("L_brkt_2A / 2B", f"{g['L_brkt_2A']:g} / {g['L_brkt_2B']:g} in")]
+        if g.get("L_brkt_drafting"):
+            gtab.append(("L_brkt_drafting", f"{g['L_brkt_drafting']:g} in"))
+        gtab += [("Pole at arm", f"{g['pole_af']:.3f} AF · {g['t_pole']:g} wall · {g['tube']}"),
                  ("Pole AF at vang bottom", f"{g['pole_af_bot']:.3f} in"),
-                 ("Vang length", f"{g['vang_length']:g} in ({g['sides']}-sided)"),
-                 ("Width fit need / have", f"{g['d_min']:.3f} / {g['pole_af']:.3f} in"),
-                 ("Weld vang → pole", f"{frac(R.welds['vang_pole'])} in {R.welds['vang_pole_type']} "
-                                      f"(min {frac(R.welds['vang_pole_min'])})"),
-                 ("Doubler required", "yes" if R.welds["doubler"] else "no"),
-                 ("Weld arm → face (E / S)", f"{frac(R.welds['arm_E'])} / {frac(R.welds['arm_S'])} in")]
+                 ("L_vang", f"{g['vang_length']:g} in ({g['sides']}-sided)"),
+                 ("dia_pole_AF_min / dia_pole", f"{g['d_min']:.3f} / {g['pole_af']:.3f} in"),
+                 ("Thru-vang weld", f"{frac(R.welds['vang_pole'])} in {R.welds['vang_pole_type']} "
+                                    f"(calc {R.welds['vang_pole_calc']:.4f}, min {frac(R.welds['vang_pole_min'])})"),
+                 ("Doubler plate", f"{frac(R.welds['doubler_t'])} in" if R.welds["doubler"] else "not required"),
+                 ("Arm weld E / S", f"{frac(R.welds['arm_E'])} / {frac(R.welds['arm_S'])} in "
+                                    f"(calc {R.welds['arm_E_calc']:.4f})")]
         gc[0].dataframe(pd.DataFrame(gtab, columns=["Item", "Value"]), hide_index=True, width="stretch")
         wt = pd.DataFrame([(k_.capitalize(), round(v_)) for k_, v_ in R.weights.items()] +
                           [("Total", round(R.steel_weight))], columns=["Part", "Weight (lb)"])
         gc[1].dataframe(wt, hide_index=True, width="stretch")
-        gc[1].caption("Density 0.28356 lb/in³. Vang length uses the pole AF at the vang bottom, clr 3 in. "
-                      "Bolts not weighed.")
+        gc[1].caption("Density 0.28356 lb/in³. Bracket weight × vang sides. Vang length uses the pole AF at the "
+                      "vang bottom, clr 3 in. Bolts not weighed.")
         if R.alternatives:
             gc[1].markdown("**Auto-size: lightest passing options**")
             gc[1].dataframe(pd.DataFrame([{
-                "Bolts": f"{z.n_bolts}×{frac(z.d_bolt)}",
+                "Bolts": f"{z.n_bolts}×{frac(z.d_bolt)} {z.grade}",
                 "Plates": (f"t {frac(z.t_brkt)}" if R.bracket == "Bent" else f"{frac(z.t_legs)} / {frac(z.t_face)}"),
                 "Steel (lb)": round(w_), "Max usage %": round(u_, 1)} for z, w_, u_ in R.alternatives]),
                 hide_index=True, width="stretch")
@@ -2982,7 +3022,8 @@ def render_arm_tab():
     bom = []
     for r in ok_res:
         z = r.sizes
-        bom.append({"Arm": r.label, "Bracket": r.bracket, "Bolts": f"{2 * z.n_bolts * r.geo['sides']} × {frac(z.d_bolt)} {z.grade}",
+        bom.append({"Arm": r.label, "Bracket": r.bracket,
+                    "Bolts": f"{2 * z.n_bolts * r.geo['sides']} × {frac(z.d_bolt)} {z.grade}",
                     "Vangs": f"2 × PL {frac(r.geo['t_vang'])} × {r.geo['h_vang']:g} × {r.geo['vang_length']:g}",
                     "Bracket plates": sz(r)[1], **{f"{k_} (lb)": round(v_) for k_, v_ in r.weights.items()},
                     "Total steel (lb)": round(r.steel_weight)})
@@ -2991,9 +3032,6 @@ def render_arm_tab():
                          file_name=f"arm_connections_{fkey}.csv")
     e[1].download_button("Connection BOM (CSV)", pd.DataFrame(bom).to_csv(index=False),
                          file_name=f"arm_connection_bom_{fkey}.csv")
-    with st.expander("Open decisions and assumptions (to confirm)"):
-        for _, txt in DECISIONS:
-            st.markdown(f"- {txt}")
 
 
 with tab9:
@@ -3001,6 +3039,7 @@ with tab9:
         render_arm_tab()
     except Exception as e:
         show_error(e)
+
 
 
 with tab8:
@@ -3252,7 +3291,7 @@ with tab8:
             } for r_ in res8]).round(2), width="stretch", hide_index=True)
 
             # ---- arm connections: thru-vang width fit -----------------------
-            from arm_connection import (BRACKET_TYPES, BEND_TYPES, ORIENTATIONS, DEFAULT_NOTE,
+            from arm_connection import (BRACKET_TYPES, BEND_TYPES, ORIENTATIONS, DEFAULT_NOTE, DEFAULT_CLEARANCE,
                                         check_all as _ac_check)
             st.subheader("Arm connections — thru-vang width fit")
             st.caption(
@@ -3273,18 +3312,13 @@ with tab8:
                 ac_show = ac_canon.copy()
                 ac_show.insert(4, ecol, (L8.agl_height - ac_show["from_top"]) if from_gl
                                else ac_show["from_top"])
-                ac_show = ac_show.drop(columns=["from_top"])
-                st.session_state.setdefault("ac_c_bent", 1.0)
-                st.session_state.setdefault("ac_c_3pc", 1.5)
+                ac_show = ac_show.drop(columns=["from_top", "Clearance c (in)"])
                 st.session_state.setdefault(f"ac_hmode_{fkey}", AC_HMODES[0])
                 num = lambda **kw: st.column_config.NumberColumn(format="%.4g", min_value=0.0, **kw)
                 with st.form(f"ac_form_{fkey}"):
                     g1 = st.columns([1, 1, 2])
-                    g1[0].number_input("Clearance c, bent (in)", min_value=0.0, step=0.25,
-                                       key="ac_c_bent", help=DEFAULT_NOTE + " A value in a row's "
-                                       "'Clearance c' column overrides this for that row.")
-                    g1[1].number_input("Clearance c, 3-piece (in)", min_value=0.0, step=0.25,
-                                       key="ac_c_3pc", help=DEFAULT_NOTE)
+                    g1[0].caption(f"Pole clearance c (fixed): {DEFAULT_CLEARANCE['Bent']:g} in bent · "
+                                  f"{DEFAULT_CLEARANCE['3-piece']:g} in 3-piece — {DEFAULT_NOTE}")
                     g1[2].radio("Bracket / vang height used by the slip-joint clearance check",
                                 AC_HMODES, key=f"ac_hmode_{fkey}",
                                 help="Calculated: vang height from the bolts (2 × outermost bolt offset "
@@ -3318,7 +3352,6 @@ with tab8:
                             "t face (in)": num(help="3-piece face plate"),
                             "Bolt d (in)": num(), "Bolts per vang": num(step=1),
                             "Bolt spacing (in)": num(),
-                            "Clearance c (in)": num(help="Blank = the per-type setting above"),
                             "Source": st.column_config.TextColumn(disabled=True),
                         })
                     ac_do = st.form_submit_button("Update arm connection check", type="primary")
@@ -3329,6 +3362,7 @@ with tab8:
                 if ac_do:
                     nc = ac_ed.copy()
                     nc.insert(3, "from_top", ac_canon["from_top"].values)
+                    nc["Clearance c (in)"] = ac_canon["Clearance c (in)"].values      # fixed (not edited)
                     nc = nc.drop(columns=[ecol])[AC_COLS].reset_index(drop=True)
                     st.session_state[f"ac_{fkey}"] = nc
                     st.session_state[ac_ver] = st.session_state.get(ac_ver, 0) + 1

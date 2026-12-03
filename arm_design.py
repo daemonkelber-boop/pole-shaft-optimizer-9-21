@@ -1,24 +1,26 @@
 """
 arm_design.py -- full arm-to-pole connection design (thru-vang + bent or
-3-piece bracket), every load case in the XML.
+3-piece bracket), every load case in the XML (or the two Mathcad cases).
 
-Phase 1: check the sizes the user typed (bolts, plates).
-Phase 2: auto-size -- the lightest bracket + vang steel (then fewest / smallest
-bolts) that passes every check for every load case at the usage target.
+Check: the sizes the user typed (the Mathcad sheet's inputs).
+Auto-size (Phase 2): the lightest vang + bracket steel (then fewest /
+smallest bolts) that passes every check for every load case.
 
-Port of the Mathcad sheets (see the arm-connection-design skill):
-  * Arm_Connection_Design_v2.0.2.mcdx            (bent bracket)
-  * Arm_Connection_Design_3PIECE_BRKT_v1.0.6.mcdx (3-piece bracket)
-Width chain / fit: arm_connection.py (unchanged, shared with Tab 8 and the
-optimizer).
+BENT BRACKET = line-for-line port of Arm_Connection_Design_v2.0.2.mcdx as
+used on SW_ARM_9.5 / COND_ARM_23.25 / COND_ARM_27 (2026-12-03); the
+regression test tests/test_arm_design_mathcad.py reproduces those three
+sheets. 3-PIECE = same structure with the v1.0.6 geometry from the skill
+notes -- NOT yet verified against a solved 3-piece sheet.
 
-OPEN DECISIONS -- where the two sheets disagree, or the skill notes do not
-give a term, the choice is a field of `DesignSettings` with the SHEET value
-(or the stated assumption) as default, so the engineer can switch it in the
-app.  See DECISIONS for the list shown in the UI.
+Engineer decisions (2026-12-03): clearance fixed 1.0 in bent / 1.5 in
+3-piece; A325 = published 92/120 ksi (0.5-1.5 in) on both brackets; bearing
+as the sheet (check 1.65 Fy); weathering plate > 4 in = 46/67 ksi; vang /
+bracket / legs / face >= 0.625 in in auto-size; auto-size bolt group must
+not raise the vang above the arm-governed height; A354 BC in the search.
+Items to look at later: FUTURE_REVIEW (shown in Tab 9, FUTURE_REVIEW.md).
 
-Units: in, ft, kip, ksi; moments from the XML in ft-k (x12 to in-k).
-Forces are taken as absolute values (conservative; settings.abs_forces).
+Units: in, kip, ksi; XML / sheet moments in ft-k (x12 to in-k). Forces are
+used as magnitudes (the sheet is filled in with magnitudes).
 """
 from __future__ import annotations
 
@@ -35,36 +37,73 @@ RHO = 0.28356                      # lb/in^3 steel, as the sheets
 CLR_VANG = 3.0                     # in, vang length clearance (sheets)
 _E = 1e-9
 
-#: UNC threads per inch (ASME B1.1 coarse; 8UN above 1 in is NOT used -- the
-#: sheets take n_threads from the coarse series)
-TPI = {0.5: 13, 0.625: 11, 0.75: 10, 0.875: 9, 1.0: 8, 1.125: 7, 1.25: 7, 1.375: 6, 1.5: 6,
-       1.75: 5, 2.0: 4.5, 2.25: 4.5, 2.5: 4, 2.75: 4, 3.0: 4}
+#: UNC threads per inch (sheet table)
+TPI = {0.25: 20, 0.375: 16, 0.5: 13, 0.625: 11, 0.75: 10, 0.875: 9, 1.0: 8, 1.125: 7, 1.25: 7,
+       1.375: 6, 1.5: 6, 1.75: 5, 2.0: 4.5, 2.25: 4.5, 2.5: 4, 2.75: 4, 3.0: 4}
 #: AISC J3.4 minimum edge distance (sheet table); > 1-1/4 in -> 1.25 d
 AISC_EDGE = {0.5: 0.75, 0.625: 0.875, 0.75: 1.0, 0.875: 1.125, 1.0: 1.25, 1.125: 1.5, 1.25: 1.625}
-#: torsion effective-flat factor n_eff (F-F and P-P alike in the sheets)
-N_EFF = {4: 0.5, 6: 2.0 / 3.0, 8: 0.75, 12: 5.0 / 6.0}
+#: bracket torsion: number of effective arm flats (sheet table no_flats_eff)
+N_EFF = {("F-F", 4): 1, ("P-P", 4): 2, ("F-F", 6): 2, ("P-P", 6): 3, ("F-F", 8): 3, ("P-P", 8): 4,
+         ("F-F", 12): 5, ("P-P", 12): 6}
 
 BOLT_GRADES = ["A325", "A354 BC"]
-BOLT_SIZES = [0.75, 0.875, 1.0, 1.125, 1.25, 1.5]        # auto-size search (A325 to 1.5 in)
-T_PLATES = [x / 16 for x in range(6, 33, 2)]               # 3/8 .. 2 in, 1/8 steps
+#: auto-size bolt search: A325 to 1-1/2 in, A354 BC to 2-1/2 in
+BOLT_SIZES = [0.75, 0.875, 1.0, 1.125, 1.25, 1.375, 1.5, 1.75, 2.0, 2.25, 2.5]
+T_MIN_AUTO = 0.625                 # in, engineer: vangs / brackets / legs / face not below 5/8
+T_PLATES = [x / 16 for x in range(10, 33, 2)]              # 5/8 .. 2 in, 1/8 steps
 
-DECISIONS = [
-    ("clearance", "Pole clearance c: bent 1.0 in, 3-piece 1.5 in (as each sheet)."),
-    ("a325_table", "A325 strengths: bent v2.0.2 table (92/120 ksi up to 1.5 in) vs 3-piece v1.0.6 "
-                   "(81/105 ksi above 1 in)."),
-    ("bearing", "Vang bearing limit 1.65 Fy (check) vs 1.9 Fy (Eq. 6.2-5 text); usage shown "
-                "against the limit (the sheet prints f_br / Fy)."),
-    ("le_fu", "Edge distance L_c trigger P > 0.24 Fu t d uses the BOLT Fu (sheet) vs the vang Fu."),
-    ("arm_weld_shape", "Arm-to-face TP-4 weld: octagon constants 0.414 / 0.438 d^3 (sheet) vs the "
-                       "arm's actual flats."),
-    ("vh_tension", "V_horz taken as bolt tension (sheet)."),
-    ("w_thick_fy", "Weathering plate > 4 in: 42/60 ksi (sheet strength table) vs 46/67 ksi "
-                   "(A588 Gr46, as labelled)."),
-    ("assumed_terms", "Not in the sheet notes, ASSUMED: vang-to-pole weld force from an elastic "
-                      "weld group (4 lines, both faces of both vangs, at one pole wall); bracket "
-                      "f_ax / f_v on the face section h x t; vang shear = V / (2 h t)."),
-    ("stiffener", "3-piece stiffener: not designed (no check in the sheet notes); legs use "
-                  "weld tolerance only."),
+#: Items the engineer flagged for future review (shown at the top of Tab 9
+#: and in FUTURE_REVIEW.md). Keep in sync with FUTURE_REVIEW.md.
+FUTURE_REVIEW = [
+    ("Vang bearing limit",
+     "Sheet checks f_br <= 1.65 Fy but its text cites Eq. 6.2-5 (1.9 Fy) and it prints the usage "
+     "ratio as f_br / Fy. The app follows the sheet check (1.65 Fy) and shows usage against that "
+     "limit; the sheet's f_br / Fy ratio is shown in the calc sheet. Look up the governing limit."),
+    ("Edge distance L_c trigger",
+     "L_e_min switches on the L_c (bearing) term when P > 0.24 Fu_BOLT t d, while P_check just "
+     "above uses Fu_VANG. Kept as the sheet; confirm which Fu is intended."),
+    ("Arm-to-bracket weld section",
+     "Sheet uses octagon constants (w_flat = 0.414(d - t - 2BR), I = 0.438 d^3, 8 sides) for every "
+     "arm, also 4-, 6- and 12-sided arms. Kept; an 'actual flats' option exists in the engine "
+     "(it reproduces 0.438 d^3 for octagons)."),
+    ("V_horz carried as bolt tension",
+     "Sheet takes the arm's horizontal shear V_horz as bolt TENSION (T_s = V_horz / 2n), on top of "
+     "the bolt shear from the moments. To review: the vang bolts run through both vangs, i.e. "
+     "horizontally across the arm; V_horz (horizontal, perpendicular to the arm in PLS-POLE davit "
+     "axes) therefore loads them along their axis only if that axis convention holds. Confirm the "
+     "PLS-POLE davit force axes against the bracket, and whether V_horz should be bolt shear "
+     "(combined with v_y) instead of, or as well as, tension."),
+    ("Arm-to-bracket weld allowable",
+     "The arm weld reuses f_allow_shear_brkt = 0.58 min(Fy_vang, Fy_pole) from the vang weld block "
+     "instead of min(Fy_arm, Fy_brkt). Same numbers for the sheets checked (65/50 ksi); differs when "
+     "the arm or bracket grade differs. Kept as the sheet."),
+    ("Weld sizes silently capped",
+     "Sheet caps the arm weld throat at 5/16 in and the vang weld at 3/4 in without failing. The app "
+     "keeps the sheet sizes but FLAGS a connection whose calculated size exceeds the cap."),
+    ("Arm TP-4 effective throat",
+     "Sheet computes t_eff_throat = t_arm - 1/8 (0.125 in for a 1/4 in arm) but never compares it "
+     "with the required throat E (often 1/4 in). Review the PJP prep vs the required throat."),
+    ("Doubler for 3-piece brackets",
+     "Bent sheet adds a doubler when the vang weld exceeds the pole wall; the 3-piece sheet has no "
+     "such provision, so the app does not flag it for 3-piece. Engineering need not confirmed -- the "
+     "same through-wall weld condition exists."),
+    ("Bent bracket thickness above 1-1/4 in",
+     "Sheet note says to use a 3-piece bracket above 1-1/4 in, but your conductor-arm sheets use "
+     "1-1/2 in bent brackets (Hot bend table goes to 2 in). The app allows bent up to 2 in."),
+    ("Vang length elevation",
+     "Sheet sizes every vang of a type with the pole AF at the BOTTOM arm (Elev_arm_bot). The app uses "
+     "the pole AF at the bottom of each vang (shorter, lighter vangs for upper arms)."),
+    ("Pole section at the arm",
+     "Sheet: one taper from the pole top and one t_pole. App: actual tube AF and wall at the arm "
+     "(including slip-joint laps)."),
+    ("3-piece bracket not verified",
+     "No solved 3-piece sheet (v1.0.6) has been compared yet; its geometry follows the skill notes and "
+     "the stress checks reuse the bent sheet's structure with the face plate. Fillet vang weld per "
+     "the notes; eccentricity uses the legs."),
+    ("3-piece stiffener",
+     "Not designed (not used at the moment) -- flag only."),
+    ("Bolt weight in auto-size",
+     "Auto-size ranks by vang + bracket steel; bolts are not weighed."),
 ]
 
 
@@ -72,60 +111,58 @@ DECISIONS = [
 class DesignSettings:
     finish: str = "G"                    # 'G' galvanized / 'W' weathering
     target: float = 100.0                # % usage limit for every check
-    threads_included: bool = True        # Fv = 0.35 Fu (else 0.45 Fu)
     fexx: float = 80.0
-    a325_table: str = "v2.0.2"           # or 'v1.0.6'
-    bearing_coef: float = 1.65           # f_br <= coef * Fy
-    le_fu: str = "bolt"                  # 'bolt' (sheet) or 'vang'
+    bearing_coef: float = 1.65           # sheet check f_br <= 1.65 Fy
     arm_weld_shape: str = "octagon"      # 'octagon' (sheet) or 'actual'
-    vh_tension: bool = True
-    w_thick_46: bool = False             # weathering > 4 in at 46/67
+    vh_tension: bool = True              # sheet: V_horz as bolt tension
     abs_forces: bool = True
     clr_vang: float = CLR_VANG
-
 
 # --------------------------------------------------------------------------
 # materials
 # --------------------------------------------------------------------------
 
 def plate_mat(t: float, S: DesignSettings) -> tuple[float, float, str]:
-    """(Fy, Fu, grade) for a bracket / vang plate by thickness."""
+    """(Fy, Fu, grade) for a bracket / vang plate by thickness (sheet table;
+    weathering > 4 in = A588 Gr46 at 46/67 ksi per engineer 2026-12-03)."""
     w = S.finish == "W"
     if t <= 1.25 + _E:
         return 65.0, 80.0, "A871 Gr65" if w else "A572 Gr65"
     if t <= 4.0 + _E:
         return 50.0, 65.0, "A588 Gr50" if w else "A572 Gr50"
-    if w and S.w_thick_46:
+    if w:
         return 46.0, 67.0, "A588 Gr46"
-    return 42.0, 60.0, "A588 Gr46 (42/60 per sheet)" if w else "A572 Gr42"
+    return 42.0, 60.0, "A572 Gr42"
 
 
-def arm_mat(t_arm: float, flats: int, bracket: str, S: DesignSettings) -> tuple[float, float]:
-    """Arm shaft (Fy, Fu): bent v2.0.2 -> 50/62 for 4 flats else 65/80;
-    3-piece v1.0.6 -> plate table on t_arm."""
-    if bracket == "Bent":
-        return (50.0, 62.0) if flats == 4 else (65.0, 80.0)
-    fy, fu, _ = plate_mat(t_arm, S)
-    return fy, fu
+def arm_mat(t_arm: float, flats: int) -> tuple[float, float]:
+    """Arm (Fy, Fu): sheet Arm_cap -- 50/62 for 4 flats, else 65/80."""
+    return (50.0, 62.0) if flats == 4 else (65.0, 80.0)
+
+
+def pole_mat(t_pole: float) -> tuple[float, float]:
+    """Pole (Fy, Fu): sheet Pole_cap by wall thickness."""
+    if t_pole <= 1.25 + _E:
+        return 65.0, 80.0
+    if t_pole <= 4.0 + _E:
+        return 50.0, 65.0
+    return 42.0, 60.0
 
 
 def bolt_mat(d: float, grade: str, S: DesignSettings) -> tuple[float, float, str]:
-    """(Fy, Fu, label) or raises ValueError."""
+    """(Fy, Fu, label). Published strengths: ASTM F3125 Gr A325 92/120 ksi
+    for 1/2-1-1/2 in; ASTM A354 Gr BC 109/125 ksi to 2-1/2 in, 99/115 above."""
     if grade == "A325":
         if d < 0.5 - _E or d > 1.5 + _E:
-            raise ValueError(f"A325 not available at d = {d:g} in (0.5-1.5 in)")
-        if S.a325_table == "v1.0.6" and d > 1.0 + _E:
-            fy, fu = 81.0, 105.0
-        else:
-            fy, fu = 92.0, 120.0
-        return fy, fu, "A325 Type 3" if S.finish == "W" else "A325 Type 1"
+            raise ValueError(f"A325 not available at d = {d:g} in (1/2 - 1-1/2 in)")
+        return 92.0, 120.0, "A325 Type 3" if S.finish == "W" else "A325 Type 1"
     if d <= 2.5 + _E:
         return 109.0, 125.0, "A354 Gr BC"
     return 99.0, 115.0, "A354 Gr BC"
 
 
 def bolt_areas(d: float) -> tuple[float, float]:
-    """(A_g, A_s) in^2; A_s = pi/4 (d - 0.9743 / n)^2."""
+    """(A_g, A_s) in^2; A_s = pi/4 (d - 0.9743 / n)^2 (sheet)."""
     n = TPI.get(round(d, 4))
     if n is None:
         n = min(TPI.items(), key=lambda kv: abs(kv[0] - d))[1]
@@ -140,13 +177,37 @@ def aisc_edge(d: float) -> float:
 
 
 def weld_min(t_thin: float) -> float:
-    """Minimum weld by the thinner part (sheet table)."""
+    """Vang weld minimum by the thinner part (sheet Thru_Vang_weld_min_size)."""
     if t_thin <= 0.25 + _E:
         return 0.125
     if t_thin <= 0.5 + _E:
         return 0.1875
     if t_thin <= 0.75 + _E:
         return 0.25
+    return 0.3125
+
+
+def weld_min_arm(t_thin: float) -> float:
+    """Arm weld minimum throat by the thinner part (sheet E_weld_min_size)."""
+    for lim, v in ((0.25, 0.125), (0.5, 0.1875), (0.75, 0.25), (1.5, 0.3125), (2.25, 0.375), (6.0, 0.5)):
+        if t_thin <= lim + _E:
+            return v
+    return 0.625
+
+
+def vang_weld_size(w: float) -> float:
+    """Sheet Thru_Vang_weld_design_size: next 1/16 up to 11/16, else 3/4."""
+    for k in range(2, 12):
+        if w <= k / 16 + _E:
+            return k / 16
+    return 0.75
+
+
+def arm_weld_size(E: float) -> float:
+    """Sheet throat_brkt_weld_calc_size: 1/8, 3/16, 1/4, else 5/16."""
+    for v in (0.125, 0.1875, 0.25):
+        if E <= v + _E:
+            return v
     return 0.3125
 
 
@@ -198,6 +259,7 @@ CHECKS = ["bolt_shear", "bolt_tension", "bolt_comb", "bearing", "vang", "bracket
 GROUPS = {"Bolts": ["bolt_shear", "bolt_tension", "bolt_comb"], "Vang bearing": ["bearing"],
           "Vang stress": ["vang"], "Bracket": ["bracket"],
           "Weld vang–pole": ["weld_vang"], "Weld arm–face": ["weld_arm"]}
+STRENGTH = ["bolt_shear", "bolt_tension", "bolt_comb", "bearing", "vang", "bracket"]
 
 
 @dataclass
@@ -209,6 +271,7 @@ class Sizes:
     t_brkt: float = 0.0       # bent
     t_legs: float = 0.0       # 3-piece
     t_face: float = 0.0
+    threads: bool = False     # threads included in the shear plane (sheet default "NO")
 
 
 @dataclass
@@ -259,11 +322,11 @@ def _inp_with(inp: ArmConnInput, z: Sizes) -> ArmConnInput:
 
 
 def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_of,
-           S: DesignSettings, fy_pole: float = 65.0, sides: int = 1,
+           S: DesignSettings, fy_pole: Optional[float] = None, sides: int = 1,
            keep_steps: bool = True) -> DesignResult:
     """All checks, all load cases, for one connection with sizes z.
 
-    sec_arm: pole section at the arm elevation (fit, vang weld wall).
+    sec_arm: pole section at the arm (fit, vang weld wall, pole Fy).
     sec_of(from_top_ft) -> PoleSection (vang length at the vang bottom)."""
     R = DesignResult(inp.label, inp.bracket, z, ok=False, names=list(F.names))
     I = _inp_with(inp, z)
@@ -271,8 +334,8 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
     if not g.ok:
         R.error = g.error
         return R
-    if z.n_bolts < 2:
-        R.error = "at least 2 bolts per vang"
+    if z.n_bolts < 2 or z.n_bolts > 10:
+        R.error = "2 to 10 bolts per vang (sheet)"
         return R
     try:
         bfy, bfu, blabel = bolt_mat(z.d_bolt, z.grade, S)
@@ -280,17 +343,24 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
         R.error = str(e)
         return R
     bent = inp.bracket == "Bent"
+    nf, orient = int(inp.arm_flats), inp.orientation
     t_v = g.t_vang
     vfy, vfu, vgrade = plate_mat(t_v, S)
     t_bk = z.t_brkt if bent else z.t_face
     kfy, kfu, kgrade = plate_mat(t_bk, S)
-    afy, afu = arm_mat(inp.t_arm, inp.arm_flats, inp.bracket, S)
-    R.mats = {"vang": f"{vgrade} ({vfy:g}/{vfu:g})", "bracket" if bent else "face": f"{kgrade} ({kfy:g}/{kfu:g})",
-              "bolts": f"{blabel} ({bfy:g}/{bfu:g})", "arm": f"{afy:g}/{afu:g}"}
+    afy, afu = arm_mat(inp.t_arm, nf)
+    t_pole = sec_arm.t_eff
+    pfy = fy_pole if fy_pole else pole_mat(t_pole)[0]
+    R.mats = {"vang": f"{vgrade} ({vfy:g}/{vfu:g})",
+              ("bracket" if bent else "face"): f"{kgrade} ({kfy:g}/{kfu:g})",
+              "bolts": f"{blabel} ({bfy:g}/{bfu:g})", "arm": f"{afy:g}/{afu:g}", "pole Fy": f"{pfy:g}"}
     if not bent:
         lfy, lfu, lgrade = plate_mat(z.t_legs, S)
         R.mats["legs"] = f"{lgrade} ({lfy:g}/{lfu:g})"
+    lim = S.target / 100.0
+    zero = np.zeros(len(F))
 
+    # ---- bolts (sheet: v_z from the moments + axial, v_y from V_vert)
     d, n, sp = z.d_bolt, z.n_bolts, z.sp
     w = g.w_vang_outer
     offs = bolt_offsets(n, sp)
@@ -298,86 +368,117 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
     Ix_b = 2.0 * sum(o * o for o in offs)
     Iy_b = 2.0 * n * (w / 2.0) ** 2
     Ag, As = bolt_areas(d)
-    Fv = (0.35 if S.threads_included else 0.45) * bfu
+    Fv = (0.35 if z.threads else 0.45) * bfu
     Ft = 0.75 * bfu
-
-    # ---- bolts
     v_z = F.Mv * c_y / Ix_b + F.Mh * (w / 2) / Iy_b + F.Mt * (w / 2) / Iy_b + F.A / (2 * n)
     v_y = F.Vv / (2 * n)
-    V = np.sqrt(v_z ** 2 + v_y ** 2)                       # resultant per bolt (k)
+    V = np.sqrt(v_z ** 2 + v_y ** 2)                       # v_res, per bolt (k)
     f_v = V / Ag
-    T_s = (F.Vh / (2 * n)) if S.vh_tension else np.zeros(len(F))
+    T_s = (F.Vh / (2 * n)) if S.vh_tension else zero
     f_t = T_s / As
     with np.errstate(invalid="ignore", divide="ignore"):
-        cap = Ft * np.sqrt(np.clip(1 - (f_v / Fv) ** 2, 0, None))
-        comb = np.where(cap > 0, np.sqrt(f_v ** 2 + f_t ** 2) / cap * 100, np.inf)
+        F_tv = Ft * np.sqrt(np.clip(1 - (f_v / Fv) ** 2, 0, None))
+        f_cb = np.sqrt(f_v ** 2 + f_t ** 2)
+        comb = np.where(F_tv > 0, f_cb / F_tv * 100, np.inf)
     R.usage["bolt_shear"] = f_v / Fv * 100
     R.usage["bolt_tension"] = f_t / Ft * 100
     R.usage["bolt_comb"] = comb
 
-    # ---- edge distance (with the bearing term), vang height
-    P = float(V.max()) if len(F) else 0.0
-    fu_test = bfu if S.le_fu == "bolt" else vfu
-    Lc = (P / (0.96 * vfu * t_v) - d / 4.0) if P > 0.24 * fu_test * t_v * d else 0.0
-    Le = ceil_to(max(1.3 * d, Lc, aisc_edge(d), 1.5), 0.25)
-    h = max(2 * c_y + 2 * Le, g.h_vang_arm)
+    # ---- edge distance and vang height (sheet; P = v_res)
+    P = V
+    P_check = 0.24 * vfu * t_v * d
+    Lc = np.where(P > P_check, P / (0.96 * vfu * t_v) - d / 4.0, 0.0)
+    trig = P > 0.24 * bfu * t_v * d
+    base_le = max(1.3 * d, aisc_edge(d), 1.5)
+    Le_min = np.where(trig, np.maximum(base_le, Lc), base_le)
+    Le = ceil_to(float(Le_min.max()) if len(F) else base_le, 0.25)
+    h1 = 2 * c_y + 2 * Le
+    h2 = g.h_vang_arm
+    h = max(h1, h2)
     if sp < 8.0 / 3.0 * d - _E:
-        R.notes.append(f"bolt spacing {sp:g} in < 2.67 d = {8 / 3 * d:.3f} in")
+        R.notes.append(f"bolt spacing {sp:g} in < sp_min = 8/3 d = {8 / 3 * d:.3f} in")
 
-    # ---- vang bearing and combined stress (both vangs)
-    f_br = V / (d * t_v)
+    # ---- vang bearing (sheet: P_comb = f_combined_bolt * A_g)
+    P_comb = f_cb * Ag
+    f_br = P_comb / (d * t_v)
     R.usage["bearing"] = f_br / (S.bearing_coef * vfy) * 100
-    A_v = 2 * h * t_v
+    bearing_sheet_ratio = f_br / vfy * 100
+
+    # ---- vang combined stress (sheet, VQ/It shear)
+    A_v = h * t_v
     Ix_v = 2 * t_v * h ** 3 / 12
     Iy_v = 2 * h * t_v ** 3 / 12 + 2 * h * t_v * ((w - t_v) / 2) ** 2
-    fa = F.A / A_v
-    fbx = F.Mv * (h / 2) / Ix_v
-    fby = F.Mh * (w / 2) / Iy_v
-    fvx, fvy = F.Vv / A_v, F.Vh / A_v
-    f_vang = np.sqrt((fa + fbx + fby) ** 2 + 3 * (fvx + fvy) ** 2)
+    Qx_v = 2 * (h * t_v / 2 * h / 4)
+    Qy_v = h * t_v * (w - t_v) / 2
+    fa = F.A / (2 * A_v)
+    fbx = F.Mv * (0.5 * h) / Ix_v
+    fby = F.Mh * (0.5 * w) / Iy_v
+    fys = F.Vv * Qx_v / (Ix_v * t_v * 2)
+    fxs = F.Vh * Qy_v / (Iy_v * t_v * 2)
+    f_vang = np.sqrt((fa + fbx + fby) ** 2 + 3 * (fxs + fys) ** 2)
     R.usage["vang"] = f_vang / (0.9 * vfy) * 100
 
-    # ---- bracket face: bending (fixed-fixed) + torsion
+    # ---- bracket (sheet). 3-piece: face plate in place of the bent plate.
     d_arm = g.d_arm
     if bent:
-        h_b, t_b, fy_b = h, z.t_brkt, kfy
+        h_b, t_b, fy_b, w_b = h, z.t_brkt, kfy, g.w_brkt_outer
         a = (w - d_arm) / 2.0
+        L2A = Le
+        L2B = Le + g.rad_brkt + 0.5
+        L_drafting = 2 * (L2A + L2B) + w_b
+        L_brkt = L2A + L2B + z.t_brkt + 0.75
     else:
         fil = max(2.0, 2 * (0.5 * z.t_legs + 5.0 / 16))
-        h_b, t_b, fy_b = ceil_to(h + fil, 0.125), z.t_face, kfy
+        h_b, t_b, fy_b, w_b = ceil_to(h + fil, 0.125), z.t_face, kfy, g.w_face
         a = max((w - d_arm) / 2.0, 0.05 * d_arm)
+        L2A = Le
+        L2B = ceil_to(Le + 0.5 * z.t_legs + 5.0 / 16, 0.125)
+        L_drafting = None
+        L_brkt = L2A + L2B + z.t_face + 0.75
     L = g.w_brkt_inner
     b = L - a
+    I_xb = w_b * t_b ** 3 / 12
     Pb = F.Mh / d_arm
     Mb = np.maximum(Pb * a * b * b / L ** 2, Pb * a * a * b / L ** 2)
-    f_b = Mb * (t_b / 2) / (h_b * t_b ** 3 / 12)
-    nf = inp.arm_flats
-    q = F.Mv / (nf * inp.d_arm_af * math.sin(math.pi / nf))
-    w_flat = inp.d_arm_af * math.tan(math.pi / nf)
-    T_a = q * N_EFF.get(nf, 0.75) * w_flat / 2
+    f_b = Mb * (t_b / 2) / I_xb
+    Q_vb = (h_b * t_b / 2) * (t_b / 4)
+    f_axb = F.A * Q_vb / (2 * h_b * I_xb)
+    f_ysb = F.Vv / (2 * h_b * t_b)
+    f_xsb = F.Vh / (2 * h_b * t_b)
+    w_af = inp.d_arm_af * math.sin(math.pi / nf)
+    tq = F.Mv / (w_af * nf)
+    n_eff = N_EFF.get((orient, nf))
+    if n_eff is None:
+        R.error = f"no torsion flat count for {orient} {nf}-sided arm (sheet table: 4/6/8/12)"
+        return R
+    T_a = tq * n_eff * w_af / 2.0
     J = h_b * t_b ** 3 / 3
     tau = T_a * t_b / J
-    A_f = h_b * t_b
-    f_brk = np.sqrt((F.A / A_f + f_b) ** 2 + 3 * (F.Vv / A_f + F.Vh / A_f + tau) ** 2)
+    f_brk = np.sqrt((f_axb + f_b) ** 2 + 3 * (f_xsb + f_ysb + tau) ** 2)
     R.usage["bracket"] = f_brk / fy_b * 100
 
-    # ---- welds
-    lim = S.target / 100.0
-    # vang -> pole: elastic weld group, 4 lines of length h at x = +-w/2 (ASSUMED)
-    Aw = 4 * h
-    Ixw = 4 * h ** 3 / 12
-    Iyw = 4 * h * (w / 2) ** 2
-    r = math.hypot(w / 2, h / 2)
-    fn = F.A / Aw + F.Mv * (h / 2) / Ixw + F.Mh * (w / 2) / Iyw
-    fs = np.hypot(F.Vv, F.Vh) / Aw + F.Mt * r / (Ixw + Iyw)
-    fr_v = np.hypot(fn, fs)
-    t_pole = sec_arm.t_eff
-    allow_v = min(0.5 * S.fexx, 0.58 * min(vfy, fy_pole))
-    need_v = fr_v / (allow_v * lim) / (1.0 if bent else math.cos(math.pi / 4))
-    wmin_v = weld_min(min(t_v, t_pole))
-    wv = max(wmin_v, ceil_to(float(need_v.max()), 1 / 16)) if len(F) else wmin_v
-    R.usage["weld_vang"] = need_v / 0.75 * 100          # vs the 3/4 in maximum weld
-    # arm -> face, TP-4 PJP
+    # ---- vang -> pole weld (sheet elastic group: 2 lines of length h, b = 1)
+    ecc = (L_brkt - L2A) + 4.0
+    A_w = 2 * h
+    Ix_w = 2 * h ** 3 / 12
+    Iy_w = 2 * h * (w / 2) ** 2
+    fz = F.Mv * (0.5 * h) / Ix_w + F.A / (2 * A_w) + F.Vv * ecc * 0.5 * h / Ix_w
+    fx = F.Mt * (0.5 * w) / Iy_w + F.Vh / (2 * h) + F.Vh * ecc * (0.5 * w) / Iy_w
+    fy = F.Mh * (0.5 * w) / Iy_w + F.Vv / (2 * h)
+    fr_v = np.sqrt(fz ** 2 + fx ** 2 + fy ** 2)
+    fy_min = min(vfy, pfy)
+    allow_v = min(0.5 * S.fexx, min(0.58 * fy_min, 1.0 * fy_min))
+    need_v = fr_v / (allow_v * lim)
+    if not bent:
+        need_v = need_v / math.cos(math.pi / 4)           # fillet leg (3-piece notes)
+    wmax = float(need_v.max()) if len(F) else 0.0
+    wv = max(weld_min(min(t_pole, t_v)), vang_weld_size(wmax))
+    R.usage["weld_vang"] = need_v / 0.75 * 100            # vs the sheet's 3/4 in top size
+    doubler = None
+    if bent and wv > t_pole + _E:
+        doubler = max(wv - t_pole, 0.5)
+
+    # ---- arm -> bracket face weld, TP-4 PJP (sheet)
     BR = 4 * inp.t_arm
     if S.arm_weld_shape == "octagon":
         wf = 0.414 * (d_arm - inp.t_arm - 2 * BR)
@@ -386,26 +487,28 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
         wf = math.tan(math.pi / nf) * (d_arm - inp.t_arm - 2 * BR)
         Aw2, Iw2 = nf * wf, _flat_lines_I(nf, d_arm, wf)
     c2 = d_arm / 2
-    fn2 = F.A / Aw2 + np.hypot(F.Mv, F.Mh) * c2 / Iw2
-    fs2 = np.hypot(F.Vv, F.Vh) / Aw2 + F.Mt * c2 / (2 * Iw2)
-    fr_a = np.hypot(fn2, fs2)
-    allow_a = min(0.5 * S.fexx, 0.58 * min(afy, kfy))
+    fsx = F.Mt * c2 / Iw2 + F.Vh / Aw2
+    fsy = F.Mh * c2 / Iw2 + F.Vv / Aw2
+    fte = F.Mv * c2 / Iw2 + F.A / Aw2
+    fr_a = np.sqrt(fte ** 2 + fsx ** 2 + fsy ** 2)
+    allow_a = allow_v                                      # sheet reuses the vang-weld allowable
     need_E = fr_a / (allow_a * lim)
-    Emin = weld_min(min(inp.t_arm, t_bk))
-    E = max(Emin, ceil_to(float(need_E.max()), 1 / 16)) if len(F) else Emin
-    R.usage["weld_arm"] = need_E / 0.3125 * 100          # vs the 5/16 in throat maximum
-    R.welds = {"vang_pole": wv, "vang_pole_type": "PJP" if bent else "fillet",
-               "vang_pole_min": wmin_v, "arm_E": E, "arm_S": E + 0.125, "arm_min": Emin,
-               "doubler": bool(bent and wv > t_pole + _E)}
-    if R.welds["doubler"]:
-        R.notes.append(f"vang weld {frac(wv)} in > pole wall {t_pole:g} in: doubler required "
-                       "(extend 6 in above/below and onto adjacent flats)")
-    if wv > 0.75 + _E:
-        R.notes.append(f"vang weld {wv:.3f} in exceeds the 3/4 in maximum")
+    Emax = float(need_E.max()) if len(F) else 0.0
+    E = max(weld_min_arm(min(inp.t_arm, t_bk)), arm_weld_size(Emax))
+    R.usage["weld_arm"] = need_E / 0.3125 * 100           # vs the sheet's 5/16 in top size
+    R.welds = {"vang_pole": wv, "vang_pole_type": "PJP" if bent else "fillet", "vang_pole_calc": wmax,
+               "vang_pole_min": weld_min(min(t_pole, t_v)), "arm_E": E, "arm_S": E + 0.125,
+               "arm_E_calc": Emax, "arm_min": weld_min_arm(min(inp.t_arm, t_bk)),
+               "doubler": doubler is not None, "doubler_t": doubler}
+    if doubler is not None:
+        R.notes.append(f"vang weld {frac(wv)} in > pole wall {t_pole:g} in: doubler plate "
+                       f"{frac(doubler)} in (sheet: max(weld - t_pole, 1/2 in))")
+    vang_weld_ok = wmax <= 0.75 + _E
+    if not vang_weld_ok:
+        R.notes.append(f"vang weld needs {wmax:.3f} in > 3/4 in (the sheet would cap it at 3/4 in)")
 
     # ---- geometry, fit, lengths, weights
-    from_top_bot = inp.from_top + h / 2 / 12.0
-    sec_bot = sec_of(from_top_bot)
+    sec_bot = sec_of(inp.from_top + h / 2 / 12.0)
     D3 = sec_bot.d_af
     if sides >= 2:
         Lv = ceil_to(D3 + 2 * (S.clr_vang + Le), 0.5)
@@ -415,47 +518,45 @@ def design(inp: ArmConnInput, z: Sizes, F: ForceSet, sec_arm: PoleSection, sec_o
     R.fit_ok = sec_arm.d_af + _E >= dmin
     R.weights["vangs"] = 2 * RHO * h * t_v * Lv
     if bent:
-        Lb = 2 * (Le + Le + g.rad_brkt + 0.5) + g.w_brkt_outer
-        R.weights["bracket"] = RHO * h * z.t_brkt * Lb * sides
-        hf = None
+        R.weights["bracket"] = RHO * h * z.t_brkt * L_drafting * sides
     else:
-        weld_tol = 0.5 * z.t_legs + 5.0 / 16
-        L_legs = Le + ceil_to(Le + weld_tol, 0.125)
-        hf = h_b
-        R.weights["legs"] = 2 * RHO * h * z.t_legs * L_legs * sides
-        R.weights["face"] = RHO * g.w_face * hf * z.t_face * sides
+        R.weights["legs"] = 2 * RHO * h * z.t_legs * (L2A + L2B) * sides
+        R.weights["face"] = RHO * g.w_face * h_b * z.t_face * sides
     R.geo = {"d_arm": d_arm, "t_vang": t_v, "w_vang_outer": w, "w_brkt_inner": g.w_brkt_inner,
              "w_brkt_outer": g.w_brkt_outer, "rad_brkt": g.rad_brkt, "e_brkt": g.e_brkt,
-             "w_face": g.w_face, "h_face": hf, "h_vang": h, "L_e": Le, "L_c": Lc,
-             "vang_length": Lv, "sides": sides, "pole_af": sec_arm.d_af, "t_pole": sec_arm.t_eff,
-             "tube": sec_arm.tube, "pole_af_bot": D3, "d_min": dmin, "c": inp.c,
-             "sp": sp, "bolt_offsets": offs, "a": a, "span": L}
-    R.notes += [x for x in g.notes if "without the bearing term" not in x]
+             "w_face": g.w_face, "h_face": None if bent else h_b, "h_vang": h, "h_vang_bolts": h1,
+             "h_vang_arm": h2, "L_e": Le, "L_c": float(Lc.max()) if len(F) else 0.0,
+             "vang_length": Lv, "sides": sides, "pole_af": sec_arm.d_af, "t_pole": t_pole,
+             "tube": sec_arm.tube, "pole_af_bot": D3, "d_min": dmin, "c": inp.c, "sp": sp,
+             "bolt_offsets": offs, "a": a, "span": L, "L_brkt_2A": L2A, "L_brkt_2B": L2B,
+             "L_brkt_drafting": L_drafting, "L_brkt": L_brkt, "ecc_pole_brkt": ecc, "n_eff": n_eff}
+    # (bent > 1-1/4 in: listed in FUTURE_REVIEW; the engineer's sheets use 1-1/2 in bent brackets)
+    R.notes += [x for x in g.notes if "without the bearing term" not in x and "recommends a 3-piece" not in x]
     if keep_steps:
-        R.steps = dict(v_z=v_z, v_y=v_y, V=V, f_v=f_v, Fv=Fv, f_t=f_t, Ft=Ft, Ag=Ag, As=As,
-                       Ix_b=Ix_b, Iy_b=Iy_b, c_y=c_y, f_br=f_br, fa=fa, fbx=fbx, fby=fby,
-                       fvx=fvx, fvy=fvy, f_vang=f_vang, vfy=vfy, Pb=Pb, Mb=Mb, f_b=f_b, tau=tau,
-                       T_a=T_a, f_brk=f_brk, fy_b=fy_b, h_b=h_b, t_b=t_b, fr_v=fr_v,
-                       allow_v=allow_v, need_v=need_v, fr_a=fr_a, allow_a=allow_a,
-                       need_E=need_E, Aw2=Aw2, Iw2=Iw2)
-    ok_lc = np.all(np.vstack([R.usage[c] for c in CHECKS if not c.startswith("weld")])
-                   <= S.target + _E, axis=0)
-    R.ok_conn = bool(np.all(ok_lc) and R.fit_ok and wv <= 0.75 + _E)
-    R.arm_weld_ok = bool(E <= 0.3125 + _E)
+        R.steps = dict(v_z=v_z, v_y=v_y, V=V, f_v=f_v, Fv=Fv, f_t=f_t, Ft=Ft, F_tv=F_tv, f_cb=f_cb,
+                       Ag=Ag, As=As, Ix_b=Ix_b, Iy_b=Iy_b, c_y=c_y, f_br=f_br, br_sheet=bearing_sheet_ratio,
+                       vfy=vfy, fa=fa, fbx=fbx, fby=fby, fxs=fxs, fys=fys, f_vang=f_vang, Pb=Pb, Mb=Mb,
+                       f_b=f_b, f_axb=f_axb, f_ysb=f_ysb, f_xsb=f_xsb, tq=tq, T_a=T_a, tau=tau,
+                       f_brk=f_brk, fy_b=fy_b, h_b=h_b, t_b=t_b, I_xb=I_xb, fz=fz, fx=fx, fy=fy,
+                       fr_v=fr_v, allow_v=allow_v, need_v=need_v, fte=fte, fsx=fsx, fsy=fsy,
+                       fr_a=fr_a, allow_a=allow_a, need_E=need_E, Aw2=Aw2, Iw2=Iw2, Lc=Lc)
+    ok_lc = np.all(np.vstack([R.usage[c] for c in STRENGTH]) <= S.target + _E, axis=0)
+    R.ok_conn = bool(np.all(ok_lc) and R.fit_ok and vang_weld_ok)
+    R.arm_weld_ok = bool(Emax <= 0.3125 + _E)
     R.ok = R.ok_conn and R.arm_weld_ok
     if not R.arm_weld_ok:
-        R.notes.append(f"arm-to-face TP-4 weld needs E = {float(need_E.max()):.3f} in > 5/16 in maximum "
-                       "throat: not solvable by bracket / bolt sizes (arm wall, base sleeve or "
-                       "weld detail)")
+        R.notes.append(f"arm-to-face TP-4 weld needs E = {Emax:.3f} in > 5/16 in (the sheet would cap "
+                       "it at 5/16 in): not solvable by bracket / bolt sizes -- arm wall, base sleeve "
+                       "or weld detail")
     if not R.fit_ok:
-        R.notes.insert(0, f"pole {sec_arm.d_af:.2f} in AF < {dmin:.2f} in needed for the vangs")
+        R.notes.insert(0, f"pole {sec_arm.d_af:.2f} in AF < {dmin:.2f} in needed for the vangs "
+                          "(CHANGE POLE TOP DIA)")
     return R
 
 
 def _flat_lines_I(n: int, d: float, wf: float) -> float:
     """I (in^3, per unit throat) of n flat weld lines of length wf centred on
-    the flats of an n-gon with across-flats d, about a centroidal axis
-    through two flats (lines only, corners excluded)."""
+    the flats of an n-gon with across-flats d (lines only, corners excluded)."""
     tot = 0.0
     for k in range(n):
         th = 2 * math.pi * k / n
@@ -471,50 +572,54 @@ def _flat_lines_I(n: int, d: float, wf: float) -> float:
 # --------------------------------------------------------------------------
 
 def auto_size(inp: ArmConnInput, F: ForceSet, sec_arm, sec_of, S: DesignSettings,
-              grade: str = "A325", sp_default: float = 4.0, fy_pole: float = 65.0,
-              sides: int = 1, n_alt: int = 5) -> DesignResult:
-    """Lightest passing sizes: minimise vang + bracket steel weight, then the
-    bolt count, then the bolt diameter. The arm-to-face weld is reported but
-    not part of the search (no bracket or bolt size changes it). Bent plates up to 1.25 in (sheet note:
-    use a 3-piece bracket above); 3-piece t_legs >= t_face - 3/4 in."""
-    found = []
-    tried = 0
+              sp_default: float = 4.0, fy_pole: Optional[float] = None, sides: int = 1,
+              threads: bool = False, grades=("A325", "A354 BC"), n_alt: int = 5) -> DesignResult:
+    """Lightest passing sizes: minimise vang + bracket steel, then the bolt
+    count, then the bolt size, then A325 before A354 BC.
+
+    Engineer rules (2026-12-03): plates (bent bracket = vang; 3-piece legs =
+    vang, face) >= 5/8 in; the bolt group must not set the vang height
+    (2 max(sp_bolt) + 2 L_e <= the arm-governed height). The arm-to-face
+    weld is reported but not part of the search (no bracket size changes it)."""
+    found, tried = [], 0
     if inp.bracket == "Bent":
-        plates = [(t, 0.0, 0.0) for t in T_PLATES if t <= 1.25 + _E]
+        plates = [(t, 0.0, 0.0) for t in T_PLATES]
     else:
-        plates = [(0.0, tl, tf) for tl in T_PLATES for tf in T_PLATES
-                  if tl >= tf - 0.75 - _E and tf >= 0.5 - _E]
-    sizes = [d for d in BOLT_SIZES if not (grade == "A325" and d > 1.5 + _E)]
-    for d in sizes:
-        sp = max(sp_default, ceil_to(8.0 / 3.0 * d, 0.125))
-        for n in range(2, 11):
-            # Bent: weight and vang width both grow with t, so the first passing
-            # t is the lightest at this (d, n). 3-piece: w_vang = arm width, so
-            # the bolt checks do not depend on the plates -- skip (d, n) when the
-            # bolts fail; otherwise keep every passing (t_legs, t_face).
-            for k, (tb, tl, tf) in enumerate(plates):
-                z = Sizes(d, n, sp, grade, tb, tl, tf)
-                r = design(inp, z, F, sec_arm, sec_of, S, fy_pole, sides, keep_steps=False)
-                tried += 1
-                if r.error:
-                    continue
-                if inp.bracket != "Bent" and k == 0:
-                    bolt_u = max(float(np.max(r.usage[c])) for c in GROUPS["Bolts"])
-                    if bolt_u > S.target + _E:
-                        break
-                if r.ok_conn:
-                    found.append(r)
-                    if inp.bracket == "Bent":
-                        break
+        plates = [(0.0, tl, tf) for tl in T_PLATES for tf in T_PLATES if tl >= tf - 0.75 - _E]
+    for grade in grades:
+        for d in BOLT_SIZES:
+            if grade == "A325" and d > 1.5 + _E:
+                continue
+            sp = max(sp_default, ceil_to(8.0 / 3.0 * d, 0.125))
+            for n in range(2, 11):
+                for k, (tb, tl, tf) in enumerate(plates):
+                    z = Sizes(d, n, sp, grade, tb, tl, tf, threads)
+                    r = design(inp, z, F, sec_arm, sec_of, S, fy_pole, sides, keep_steps=False)
+                    tried += 1
+                    if r.error:
+                        continue
+                    if r.geo["h_vang_bolts"] > r.geo["h_vang_arm"] + _E:
+                        continue                    # bolts would set the vang height
+                    if inp.bracket != "Bent" and k == 0:
+                        bu = max(float(np.max(r.usage[c])) for c in GROUPS["Bolts"])
+                        if bu > S.target + _E:
+                            break                   # 3-piece: bolt checks independent of the plates
+                    if r.ok_conn:
+                        found.append(r)
+                        if inp.bracket == "Bent":
+                            break                   # weight grows with t at this (d, n)
     if not found:
-        z0 = Sizes(sizes[-1], 10, max(sp_default, ceil_to(8 / 3 * sizes[-1], 0.125)), grade,
-                   1.25 if inp.bracket == "Bent" else 0.0, 2.0, 2.0)
+        z0 = Sizes(BOLT_SIZES[-1], 2, max(sp_default, ceil_to(8 / 3 * BOLT_SIZES[-1], 0.125)),
+                   grades[-1], T_PLATES[-1] if inp.bracket == "Bent" else 0.0, T_PLATES[-1],
+                   T_PLATES[-1], threads)
         r = design(inp, z0, F, sec_arm, sec_of, S, fy_pole, sides)
         r.auto = True
-        r.notes.insert(0, f"auto-size: no passing combination in {tried} tried "
-                          "(largest sizes shown)")
+        r.ok = r.ok_conn = False
+        r.notes.insert(0, f"auto-size: no passing combination in {tried} tried with plates >= 5/8 in and "
+                          "bolts within the arm-governed vang height (showing the largest plates)")
         return r
-    key = lambda r: (round(r.steel_weight, 1), r.sizes.n_bolts, r.sizes.d_bolt)
+    key = lambda r: (round(r.steel_weight, 1), r.sizes.n_bolts, r.sizes.d_bolt,
+                     0 if r.sizes.grade == "A325" else 1)
     found.sort(key=key)
     best = design(inp, found[0].sizes, F, sec_arm, sec_of, S, fy_pole, sides)
     best.auto = True
