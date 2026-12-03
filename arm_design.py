@@ -77,6 +77,13 @@ FUTURE_REVIEW = [
      "The arm weld reuses f_allow_shear_brkt = 0.58 min(Fy_vang, Fy_pole) from the vang weld block "
      "instead of min(Fy_arm, Fy_brkt). Same numbers for the sheets checked (65/50 ksi); differs when "
      "the arm or bracket grade differs. Kept as the sheet."),
+    ("Arm weld: M_horz counted as shear",
+     "Arm-to-bracket weld puts M_horz into f_brkt_weld_shear_y (M_horz c / I) and only M_vert into "
+     "tension. M_horz bends the arm sideways, so it is a normal (push-pull) stress on the weld like "
+     "M_vert. Treated as shear, the arm wall looks overloaded (27ft C2 broken: 13.7 k/in on 1/4 in = "
+     "55 ksi vs 0.58 Fy = 37.7); treated as normal it is 54 ksi vs Fy 65 (84%), consistent with "
+     "PLS-POLE's own arm usage of 91.3% at the base. Also review whether a CJP groove weld with "
+     "matching filler should be checked on the base metal instead of the 0.5 F_EXX throat check."),
     ("Weld sizes silently capped",
      "Sheet caps the arm weld throat at 5/16 in and the vang weld at 3/4 in without failing. The app "
      "keeps the sheet sizes but FLAGS a connection whose calculated size exceeds the cap."),
