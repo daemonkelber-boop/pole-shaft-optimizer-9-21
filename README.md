@@ -153,3 +153,29 @@ and downloadable `trace.jsonl` / `status.json` / `error.log` / candidate CSV. He
 stdout as `[opt-trace]` lines (Streamlit Cloud "Manage app" log). A run marked **orphaned** means
 the server process restarted during it (out of memory, redeploy or sleep); its last heartbeat shows
 how far it got and the memory it was using.
+
+## Feasibility check, no-design diagnosis, Troubleshoot (Tab 6)
+
+- **🔎 Check feasibility** (also runs automatically on **▶ Run**): sweeps the tip/base grid with
+  the optimizer's fast pre-screen (layout-independent checks + the lower bound on a few
+  representative tube layouts; seconds, no analysis). Shows a tip × base map coloured by the
+  first check each pair fails, what each blocking rule needs in numbers (base plate: minimum
+  base with 2.25 in anchor bolts; taper; w/t per wall; deflection/strength from a wider sweep),
+  and suggested ranges with an **Apply** button. If no pair can work the run is not started
+  (**Run anyway** is offered). Bracket / vang clearances depend on joint positions, so they are
+  checked in the search, not on the map.
+- **Rejection counts**: every pair ruled out before analysis is counted by reason
+  (`Optimizer.diag`, `res['diag']`), shown live, in the candidate log and on the no-design screen.
+- **No-design screen**: what happened in one sentence, counts and timings, XML warnings
+  (no base plate on a foundation pole, baseline over 100%, w/t over limit, joints in a clearance
+  zone), what each rule needs, the closest design (lightest design breaking only the blocking
+  rule, and by how much), and the rule-by-rule test.
+- **🛠 Troubleshoot** (collapsed): "Which rule blocks?" (one rule relaxed at a time) and "Find the
+  closest design" for any rule.
+- Base plate screen uses first-order base moments (the baseline's P-delta made it too strict
+  when the baseline was far over its limits); every reported design is still checked with its
+  own reactions. XML without a base plate on a non-embedded pole: Tab 6 asks whether to size one
+  (default Yes).
+- Starting point by load case (strength %, deflection % and each case's deflection limit) at the
+  top of Tab 6.
+- Code: `diagnostics.py` (computation), `diag_ui.py` (views), tests in `tests/test_diagnostics.py`.

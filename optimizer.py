@@ -386,6 +386,44 @@ def length_class(spec: PoleSpec, C: OptConstraints) -> dict:
 # Optimizer
 # --------------------------------------------------------------------------
 
+#: How far a rejected combination got through the checks; a (tip, base)
+#: pair is reported under the furthest check any of its layouts reached.
+STAGE_RANK = {'taper': 0, 'length': 1, 'segments': 1, 'wt': 2, 'clearance': 3, 'arm_fit': 3,
+              'geometry': 1, 'strength': 4, 'deflection': 5, 'baseplate': 6}
+
+#: Plain-language names for the rejection categories.
+REASON_LABEL = {
+    'taper': 'taper outside the limits',
+    'length': 'tube length outside the limits',
+    'segments': 'shaft count / layout not allowed',
+    'wt': 'w/t over the limit',
+    'clearance': 'joint inside a bracket / vang clearance zone',
+    'arm_fit': 'arm connection does not fit the pole',
+    'geometry': 'geometry not possible',
+    'strength': 'strength needs a wall thicker than the max',
+    'deflection': 'deflection needs a wall thicker than the max',
+    'baseplate': 'no base plate / anchor bolt layout fits',
+}
+
+
+def classify_geometry(why: str) -> str:
+    """Category of a make_spec rejection message."""
+    w = (why or '').lower()
+    if w.startswith('taper'):
+        return 'taper'
+    if 'w/t' in w:
+        return 'wt'
+    if ' vs ' in w and 'joint' in w:
+        return 'clearance'
+    if w.startswith('arm connection'):
+        return 'arm_fit'
+    if 'shafts, fixed count' in w:
+        return 'segments'
+    if 'tube' in w or 'slip joint' in w or 'bottom' in w:
+        return 'length'
+    return 'geometry'
+
+
 @dataclass
 class Evaluated:
     design: Design
@@ -444,12 +482,25 @@ class Optimizer:
         self.env_s, self.env_M = env_s, env
         # deflection-limited cases: moment diagrams + allowable tip deflection
         self.defl_cases = []
+        self.defl_case_names: List[str] = []
         for x in ([] if C.defl_disabled() else b.cases.values()):
             dc = x.defl_check
             if dc and dc.get('allowable_ft'):
                 allow = dc['allowable_ft'] * C.defl_target / 100.0
                 self.defl_cases.append((x.defl.s.copy(), np.abs(x.defl.Mx).copy(),
                                         np.abs(x.defl.My).copy(), allow))
+                self.defl_case_names.append(str(x.case))
+        # Diagnostics: why combinations were ruled out before any analysis.
+        # pair_reasons counts (tip, base) pairs by the furthest check any of
+        # their layouts reached (see diagnostics.STAGES); layout_reasons
+        # counts every (pair, layout) bound that failed. Read by the app's
+        # no-design screen and the candidate log.
+        from collections import Counter as _Counter
+        self.diag = dict(pairs_total=0, pairs_built=0, pairs_with_candidates=0,
+                         pair_reasons=_Counter(), layout_reasons=_Counter(),
+                         eval_reasons=_Counter(), examples={}, build_s=0.0,
+                         build_cut='')
+        self._lb_why: Tuple[str, str] = ('', '')
         self.truncated = False
         self.trunc_reason = ''
         self.lb_remaining = float('inf')
@@ -468,7 +519,39 @@ class Optimizer:
         if self.bp_on:
             import dataclasses
             self._bp_R = dataclasses.replace(C.bp_rules, target=C.strength_target)
-            self._bp_reac = base_reactions(b.cases)
+            self._bp_reac_baseline = base_reactions(b.cases)
+            self._bp_reac = self._screen_reactions(b, self._bp_reac_baseline)
+
+    def _screen_reactions(self, b, reac: dict) -> dict:
+        """Base reactions for the base-plate SCREEN.
+
+        The baseline's own base moments include its P-delta, which is large
+        when the baseline is far over its limits (007: 158% deflection), so
+        screening every candidate with them rejected pairs that work. The
+        screen uses the FIRST-ORDER base moment of each case (no P-delta;
+        point loads are geometry independent), which no passing candidate
+        can be below by more than its shaft-wind difference. Every reported
+        design is still checked with its own second-order reactions in
+        _rank, so this only changes which pairs the search tries."""
+        out = {k: (v.copy() if isinstance(v, np.ndarray) else list(v)) for k, v in reac.items()}
+        self.bp_screen_ratio = 1.0
+        try:
+            ratios = []
+            for i, nm in enumerate(reac['names']):
+                cr = b.cases[nm]
+                m = build_load_model(self.baseline_spec, self.base, nm, ds=2.0)
+                f = first_order_forces(m, float(cr.defl.s[-1]))
+                m1 = math.hypot(f['Mx'], f['My'])
+                m2 = math.hypot(reac['Mx'][i], reac['My'][i])
+                r = min(1.0, max(0.5, m1 / m2)) if m2 > 1e-6 else 1.0
+                out['Mx'][i] *= r
+                out['My'][i] *= r
+                ratios.append(r)
+            if ratios:
+                self.bp_screen_ratio = float(min(ratios))
+        except Exception:                    # never let the screen break a run
+            return {k: (v.copy() if isinstance(v, np.ndarray) else list(v)) for k, v in reac.items()}
+        return out
 
     # ---------------- helpers ----------------
     def bp_feasible(self, D_af: float, t: float) -> bool:
@@ -788,6 +871,7 @@ class Optimizer:
                 if spec is not None:
                     break
             if spec is None:
+                self._lb_why = ('geometry', why)
                 return None, ()
         lay = spec.layout()
         gl = spec.groundline_rel
@@ -814,14 +898,17 @@ class Optimizer:
             samples.append((ss, D, above, h))
         # per-tube necessary conditions -> next gauge up is still a valid bound
         snap = []
-        for need in t_str:
+        for j_, need in enumerate(t_str):
             k = next((i for i, g in enumerate(G) if g >= need - 1e-9), None)
             if k is None:
+                self._lb_why = ('strength', f"tube {j_ + 1} needs a wall of about {need:.3f} in "
+                                            f"> max {G[-1]:g} in")
                 return None, ()
             snap.append(G[k])
         t_str = snap
         t = np.array(t_str)
-        for (s_, Mx_, My_, allow) in self.defl_cases:
+        defl_drv = ''
+        for ci_, (s_, Mx_, My_, allow) in enumerate(self.defl_cases):
             A = []
             for (ss, D, above, h) in samples:
                 M = self._cand_env(spec, ss, case_s=s_, case_M=np.hypot(Mx_, My_))
@@ -839,13 +926,21 @@ class Optimizer:
                     hi_l = lam          # walls too thin -> smaller multiplier
                 else:
                     lo_l = lam
-            t = np.maximum(t, np.sqrt(A / (lo_l * cw)))   # feasible side
+            t_new = np.maximum(t, np.sqrt(A / (lo_l * cw)))   # feasible side
+            if t_new.max() > G[-1] + 1e-9 and not defl_drv:
+                defl_drv = self.defl_case_names[ci_] if ci_ < len(self.defl_case_names) else ''
+            t = t_new
         if t.max() > G[-1] + 1e-9:
+            k_ = int(np.argmax(t))
+            self._lb_why = ('deflection', f"case {defl_drv or '?'}: tube {k_ + 1} would need a wall of "
+                                          f"about {t.max():.3f} in > max {G[-1]:g} in")
             return None, ()
         idx = tuple(next(i for i, g in enumerate(G) if g >= tk - 1e-9) for tk in t)
         if self.bp_on:
             kb = next((i for i in range(idx[-1], len(G)) if self.bp_feasible(d.base, G[i])), None)
             if kb is None:
+                self._lb_why = ('baseplate', f"no plate / {self._bp_R.bolt_d:g} in anchor bolt layout passes at base "
+                                             f"{d.base:g} in with any bottom wall")
                 return None, ()          # no bottom wall makes the base plate work
             if kb > idx[-1]:
                 idx = idx[:-1] + (kb,)
@@ -854,10 +949,13 @@ class Optimizer:
             for k, tb in enumerate(lay):
                 cap = C.max_length_for_thickness(G[idx[k]])
                 if cap is not None and tb['length'] > cap + 1e-6:
+                    self._lb_why = ('length', f"tube {k + 1} {tb['length']:.2f} ft > max {cap:g} ft "
+                                              f"for its wall")
                     return None, ()
         # steel area is 3.22 (D - t) t (mid-wall), so take t x per-ft
         # length back off the outside-diameter weight (as weight.py does)
         c_len = np.array([3.22 * 12.0 / 1728.0 * 490.0 * (tb['end'] - tb['start']) for tb in lay])
+        self._lb_why = ('pass', '')
         return float(np.dot(c_w, t) - np.dot(c_len, t * t)), idx
 
     def _eval(self, d: Design, full: bool = False) -> Tuple[Optional[Evaluated], str]:
@@ -868,11 +966,13 @@ class Optimizer:
         spec, why = make_spec(d, self.H, self.emb, self.C, self.G)
         if spec is None:
             self.cache[key] = None
+            self.diag['eval_reasons'][classify_geometry(why)] += 1
             self._log(d, None, why)
             return None, why
         C = self.C
         if self.bp_on and not self.bp_feasible(spec.base_diameter, spec.segments[-1].thickness):
             self.cache[key] = None
+            self.diag['eval_reasons']['baseplate'] += 1
             self._log(d, None, 'base plate infeasible (no plate / anchor bolt layout passes)', spec=spec)
             return None, 'baseplate'
         self.n_evals += 1
@@ -895,7 +995,9 @@ class Optimizer:
         self.cache[key] = e if ok else None
         self._log(d, e, 'pass' if ok else 'fail', r)
         if not ok:
-            return None, self._fail_reason(r)
+            fr = self._fail_reason(r)
+            self.diag['eval_reasons']['strength' if fr.startswith('strength') else 'deflection'] += 1
+            return None, fr
         return e, ''
 
     def _fail_reason(self, r: CandidateResult) -> str:
@@ -1111,11 +1213,68 @@ class Optimizer:
                           f"{min((x.weight for x in self.found.values()), default=float('nan')):,.0f} lb")
             self._record(self.size(d))
 
+    def _pair_precheck(self, tip: float, base: float) -> Tuple[str, str]:
+        """Layout-independent checks for a (tip, base) pair, done BEFORE the
+        (slower) splice-height layouts are built for it. Returns
+        (category, detail); category '' = pair may work.
+          * taper: no joint pattern can bring (base - tip) / H inside the
+            taper limits (slip steps add at most 2 t_max + clearance each);
+          * base plate: no anchor bolt layout passes at this base even with
+            the thickest bottom wall (screen reactions)."""
+        C, H = self.C, self.H
+        nj_max = max(C.max_segments - 1, 0)
+        tmin = (base - tip) / H
+        tmax = (base - tip + nj_max * (2 * self.G[-1] + C.slip_clearance)) / H
+        if tmax < C.taper_min - 1e-9:
+            return 'taper', f"taper at most {tmax:.4f} < min {C.taper_min:g} in/ft"
+        if tmin > C.taper_max + 1e-9:
+            return 'taper', f"taper at least {tmin:.4f} > max {C.taper_max:g} in/ft"
+        if self.bp_on and not self.bp_feasible(base, self.G[-1]):
+            return 'baseplate', (f"no plate / {self._bp_R.bolt_d:g} in anchor bolt layout passes at "
+                                 f"base {base:g} in, even with a {self.G[-1]:g} in bottom wall")
+        return '', ''
+
+    def _note(self, bucket: str, cat: str, detail: str, tip, base, up=None):
+        """Count a rejection and keep the first example of each category."""
+        self.diag[bucket][cat] += 1
+        ex = self.diag['examples']
+        if cat not in ex and detail:
+            ex[cat] = dict(tip=tip, base=base, layout=None if up is None else
+                           ' / '.join('auto' if x is None else f"{x:g}" for x in up),
+                           detail=detail)
+
     def _combos(self, tips, bases, layouts) -> List[Tuple[float, Design]]:
         C, H = self.C, self.H
         out = []
+        n_pairs = len(tips) * len(bases)
+        # count only the coarse list (refinement revisits neighbours of the best)
+        counting = self.phase == 'Building candidate list'
+        note_ = self._note if counting else (lambda *a, **k: None)
+        if counting:
+            self.diag['pairs_total'] += n_pairs
+        t_build = time.time()
+        i_pair = 0
         for tip in tips:
             for base in bases:
+                i_pair += 1
+                if self.phase == 'Building candidate list' and (i_pair % 10 == 1 or i_pair == n_pairs):
+                    self.progress(min(0.02 + 0.03 * i_pair / max(n_pairs, 1), 0.05),
+                                  f"Building candidate list: tip/base pair {i_pair}/{n_pairs} "
+                                  f"(D {tip}/{base}) -- {len(out):,} combinations so far")
+                # the time limit covers the list build too (before this a
+                # wide range could use the whole limit here with 0 analyses)
+                if self._over_budget():
+                    self.truncated = True
+                    if counting:
+                        self.diag['build_cut'] = (f"time limit reached while building the candidate "
+                                                  f"list ({i_pair - 1} of {n_pairs} tip/base pairs)")
+                    break
+                if counting:
+                    self.diag['pairs_built'] += 1
+                cat, det = self._pair_precheck(tip, base)
+                if cat:
+                    note_('pair_reasons', cat, det, tip, base)
+                    continue
                 lays = list(layouts)
                 # splice-height layouts and the seed's own tube lengths are
                 # tried for every pair, alongside the standard grid
@@ -1125,17 +1284,38 @@ class Optimizer:
                 seen_l = set(lays)
                 lays += [u for u in extra if u not in seen_l]
                 # quick taper pre-filter (steps between 0 and 2.2 in per joint)
+                best_stage, best_cat, best_det, best_up = -1, '', '', None
+                n_ok = 0
                 for up in lays:
                     nj = len(up)
                     tmin = (base - tip) / H
                     tmax = (base - tip + nj * (2 * self.G[-1] + C.slip_clearance)) / H
                     if tmax < C.taper_min - 1e-9 or tmin > C.taper_max + 1e-9:
-                        continue
-                    d = Design(tip, base, up, ())
-                    lb, idx = self._lower_bound(d)
-                    if lb is None:
-                        continue
-                    out.append((lb, Design(tip, base, up, idx)))
+                        cat_, det_ = 'taper', f"taper {tmin:.4f}-{tmax:.4f} outside [{C.taper_min:g}, {C.taper_max:g}]"
+                    else:
+                        d = Design(tip, base, up, ())
+                        lb, idx = self._lower_bound(d)
+                        if lb is not None:
+                            out.append((lb, Design(tip, base, up, idx)))
+                            n_ok += 1
+                            continue
+                        cat_, det_ = self._lb_why
+                        if cat_ == 'geometry':
+                            cat_ = classify_geometry(det_)
+                    note_('layout_reasons', cat_, det_, tip, base, up)
+                    st_ = STAGE_RANK.get(cat_, 0)
+                    if st_ > best_stage:
+                        best_stage, best_cat, best_det, best_up = st_, cat_, det_, up
+                if n_ok:
+                    if counting:
+                        self.diag['pairs_with_candidates'] += 1
+                elif best_cat:
+                    note_('pair_reasons', best_cat, best_det, tip, base, best_up)
+            else:
+                continue
+            break
+        if counting:
+            self.diag['build_s'] += time.time() - t_build
         out.sort(key=lambda x: x[0])
         return out
 
@@ -1194,7 +1374,10 @@ class Optimizer:
                 f"{L:g}" for L in C.custom_uppers) + " ft (+ bottom) is searched; baseline not seeded")
 
         self.progress(0.02, "Building coarse candidate list")
+        self.phase = 'Building candidate list'
         combos = self._combos(tips, bases, lay_c)
+        if self.diag['build_cut']:
+            self.trunc_reason = self.diag['build_cut']
         self._search(combos, "Coarse search", 0.05, 0.55)
 
         # refine around the best designs on the fine grid; repeat (up to
@@ -1455,7 +1638,8 @@ class Optimizer:
                       lb_remaining=(None if self.lb_remaining == float('inf') else self.lb_remaining), n_evals=self.n_evals,
                       elapsed=time.time() - self.t0, screen_cases=self.screen_cases,
                       history=list(self.history), fab_table=fab_table,
-                      baseline=self.baseline_info(), dropped=dropped)
+                      baseline=self.baseline_info(), dropped=dropped,
+                      diag=self.diag_summary())
         if not kept:
             return dict(winner=None, alternates=[], kept=[], **common)
         ranked = [champ] + sorted([e for e in kept if e is not champ], key=eff)
@@ -1499,6 +1683,18 @@ class Optimizer:
         return size_baseplate(e.spec.base_diameter, bot.thickness, bot.fy,
                               base_reactions(e.result.cases), R,
                               bend_radius_factor=self.C.bend_radius_factor)
+
+    def diag_summary(self) -> dict:
+        """Plain-data copy of the rejection diagnostics (picklable)."""
+        d = self.diag
+        return dict(pairs_total=d['pairs_total'], pairs_built=d['pairs_built'],
+                    pairs_with_candidates=d['pairs_with_candidates'],
+                    pair_reasons=dict(d['pair_reasons']), layout_reasons=dict(d['layout_reasons']),
+                    eval_reasons=dict(d['eval_reasons']), examples=dict(d['examples']),
+                    build_s=round(d['build_s'], 1), build_cut=d['build_cut'],
+                    n_evals=self.n_evals, bp_on=self.bp_on,
+                    bp_screen_ratio=getattr(self, 'bp_screen_ratio', 1.0),
+                    defl_case_names=list(self.defl_case_names))
 
     def baseline_info(self) -> dict:
         b = self.baseline_result

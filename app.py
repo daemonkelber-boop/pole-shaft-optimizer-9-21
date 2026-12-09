@@ -216,6 +216,14 @@ def live_run_panel(run_id):
     if idle >= RT.STALL_S:
         st.warning(f"No progress for {idle:.0f} s. The worker's current position is being "
                    "logged; see Run tracker & error log.")
+    dg = getattr(o, "diag", None) if o is not None else None
+    if dg and dg.get("pairs_built"):
+        import diagnostics as _Dl
+        try:                                 # the worker updates these counters live
+            _snap = {k: (dict(v) if isinstance(v, dict) else v) for k, v in dict(dg).items()}
+            st.caption("Pre-screen so far: " + " · ".join(_Dl.summary_lines(_snap)))
+        except RuntimeError:
+            pass
     if st.button("■ Stop run (keep the designs found so far)", key=f"stop_{run.id}"):
         RT.stop(run.id)
         st.toast("Stop requested -- ranking the designs found so far")
@@ -1497,6 +1505,37 @@ with tab6:
             st.caption(f"PLS-POLE reported {pls_total:,.1f} lb; {plate_note}. "
                        "All savings below are measured against the engine shaft weight." if pls_total else "")
 
+            @st.cache_data(show_spinner=False)
+            def _baseline_case_rows(path_, mtime_, br_, shear_, lap_):
+                from strength import evaluate_candidate as _ev
+                import diagnostics as _Db
+                r_ = _ev(build_spec(load_parsed(path_)), load_baseline(path_), bend_radius_factor=br_,
+                         shear_mode=shear_, lap_stiffness=lap_)
+                return _Db.baseline_cases(r_, None)
+
+            try:
+                _bc_rows = _baseline_case_rows(tmp_path, os.path.getmtime(tmp_path), BR, SHEAR, LAP)
+            except Exception as e_:
+                _bc_rows = []
+                st.caption(f"Per-load-case starting point unavailable: {e_}")
+            if _bc_rows:
+                _dfb = pd.DataFrame(_bc_rows)
+                _smax = _dfb['Strength %'].max()
+                _dmax = _dfb['Deflection %'].max() if _dfb['Deflection %'].notna().any() else None
+                _dfb.insert(0, 'Governs', [
+                    ('strength' if r_['Strength %'] == _smax else '') +
+                    (' deflection' if _dmax is not None and r_['Deflection %'] == _dmax else '')
+                    for r_ in _bc_rows])
+                _over = (_smax or 0) > 100 or (_dmax or 0) > 100
+                with st.expander(f"Starting point by load case — max strength {_smax:.1f}%"
+                                 + (f", max deflection {_dmax:.1f}%" if _dmax is not None else "")
+                                 + (" ⚠️ over 100%" if _over else ""), expanded=_over):
+                    st.dataframe(_dfb, width="stretch", hide_index=True)
+                    st.caption("Deflection limits come from each load case in the XML (% of pole height "
+                               "or length). The cases with the highest usage usually drive the design: "
+                               "if a deflection case is far over 100%, expect larger diameters, not "
+                               "just thicker walls.")
+
             def _parse_thick_len(txt):
                 out = {}
                 if not txt or not str(txt).strip():
@@ -1538,7 +1577,7 @@ with tab6:
                 strength_target=100.0, defl_target=100.0, tolerance_pct=0.0,
                 fab_penalty_pct=2.0,
                 n_alternates=10, log_all=True, time_limit_min=15.0, max_evals=200000,
-                bp_on=True, ko_on=False, ac_on=True, cs_on=False, fixn_on=False, fixn=4)
+                bp_on=True, bp_noxml="Yes", ko_on=False, ac_on=True, cs_on=False, fixn_on=False, fixn=4)
             for k, v in DEF.items():
                 st.session_state.setdefault(f"o_{k}", v)
             if st.button("↺ Reset all constraints to defaults"):
@@ -1702,6 +1741,14 @@ with tab6:
                                  "the baseline base reactions; every reported design is then re-checked "
                                  "with its own reactions. Compare plate options in Tab 7.")
                 st.caption(bp_fy_note(p6) + " Change the finish in Tab 7.")
+                _xml_bp6 = str(_gst6(p6, 'steel_pole_properties')[0].get('base_plate', '')).lower() == 'yes'
+                if not _xml_bp6 and not spec6.embedment:
+                    st.radio("This XML has **no base plate**, but the pole is not embedded "
+                             "(foundation pole). Size a base plate in the search?",
+                             ["Yes", "No"], key="o_bp_noxml", horizontal=True,
+                             help="Yes: the search requires a feasible plate / 2.25 in anchor bolt "
+                                  "layout (Tab 7 settings) exactly as for a base-plate pole. No: "
+                                  "shaft only, no base plate rule.")
                 st.markdown("**Special: bracket / vang clearance to slip joints**")
                 from pole_layout import build_layout as _bl6
                 _L6 = _bl6(spec6, base6, p6)
@@ -1779,7 +1826,14 @@ with tab6:
                 st.checkbox("Live candidate log", key="o_log_all",
                             help="Show every candidate in a scrollable table while the search runs "
                                  "(pass / fail / rejected, weight vs baseline, tube usages).")
-                go_run = st.form_submit_button("▶ Run optimizer", type="primary")
+                _bc6 = st.columns([1, 1, 2])
+                go_run = _bc6[0].form_submit_button("▶ Run optimizer", type="primary")
+                go_feas = _bc6[1].form_submit_button(
+                    "🔎 Check feasibility",
+                    help="Sweeps the tip/base grid with the fast pre-screen (seconds, no analysis): "
+                         "which pairs can work, what blocks the rest, and the values each rule "
+                         "needs. Also runs automatically when you press Run; if no pair can work "
+                         "the run is not started.")
 
             def _pos(txt):
                 out = []
@@ -1792,7 +1846,8 @@ with tab6:
             def _bp_rules(p_, S_):
                 return bp_rules_from_state(p_)
 
-            if go_run:
+            def _make_C6():
+                """OptConstraints from the submitted Tab 6 form (+ Tab 7 / Tab 8 rows)."""
                 S = st.session_state
                 ov = {k: 'flange' for k in _pos(S.o_flange_at)}
                 ov.update({k: 'slip' for k in _pos(S.o_slip_at)})
@@ -1865,7 +1920,9 @@ with tab6:
                     time_limit_s=float(S.o_time_limit_min) * 60.0,
                     max_evaluations=int(S.o_max_evals),
                     coarse_len_values=_coarse6,
-                    bp_rules=_bp_rules(p6, S) if S.o_bp_on else None,
+                    bp_rules=(_bp_rules(p6, S) if (S.o_bp_on and (_xml_bp6 or spec6.embedment or
+                                                                  S.get("o_bp_noxml", "Yes") == "Yes"))
+                              else None),
                     keepout=(_ko6 if S.get("o_ko_on") else []),
                     arm_fit=(_ac6 if S.get("o_ac_on") else []))
                 if S.get("o_fixn_on"):
@@ -1886,6 +1943,10 @@ with tab6:
                                           for k, j in enumerate(_cs6["joints"])}
                     C6.max_segments = max(C6.max_segments, _n6)
                     C6.fix_bottom = False
+                return C6
+
+            def _launch(C6):
+                S = st.session_state
 
                 # Run in a background worker owned by the server (run_tracker):
                 # switching windows, a dropped websocket, reloading the page or
@@ -1900,8 +1961,19 @@ with tab6:
                     def _factory(run_, _b=base6, _s=spec6, _c=C6, _l=_log_on, _O=Optimizer):
                         return _O(_b, _s, _c, run_.progress, log_all=_l)
 
-                    def _finish(run_, opt_, res_, _c=C6, _f=tmp_path, _w=w_base):
-                        return dict(res=res_, C=_c, log=opt_.log, file=_f, w_base=_w, run_id=run_.id)
+                    def _finish(run_, opt_, res_, _c=C6, _f=tmp_path, _w=w_base, _b=base6, _s=spec6):
+                        out_ = dict(res=res_, C=_c, log=opt_.log, file=_f, w_base=_w, run_id=run_.id)
+                        if res_.get("winner") is None and not run_.stop_event.is_set():
+                            # no design: diagnose in the worker (map, needed values,
+                            # rule-by-rule test, closest design) -- about 15-90 s
+                            import diagnostics as _D
+                            try:
+                                out_["nodesign"] = _D.no_design_report(
+                                    _b, _s, _c, diag=res_.get("diag"),
+                                    progress=lambda f_, m_: run_.progress(0.99, m_))
+                            except Exception as e_:
+                                out_["nodesign_err"] = f"{type(e_).__name__}: {e_}"
+                        return out_
 
                     _settings = {k_: S[k_] for k_ in list(S.keys()) if str(k_).startswith("o_")
                                  and isinstance(S[k_], (int, float, str, bool))}
@@ -1914,6 +1986,97 @@ with tab6:
                     st.query_params["run"] = _run.id
                     for k_ in ("opt_result", "opt_pick", "opt_pickable", "opt_collected"):
                         S.pop(k_, None)
+
+            if go_run or go_feas:
+                S = st.session_state
+                C6 = _make_C6()
+                import diagnostics as _D6
+                with st.spinner("Checking which tip/base pairs can work (fast pre-screen, no analysis)…"):
+                    try:
+                        _rep6 = _D6.pre_run_report(base6, spec6, C6)
+                    except Exception as e_:
+                        _rep6 = None
+                        st.warning(f"Feasibility check failed ({type(e_).__name__}: {e_}); "
+                                   "the run is started anyway.")
+                S["opt_feas"] = dict(file=tmp_path, rep=_rep6, C=C6, blocked=False, show=True)
+                if go_run:
+                    if _rep6 is not None and _rep6["fmap"]["n_ok"] == 0:
+                        S["opt_feas"]["blocked"] = True
+                    else:
+                        S["opt_feas"]["show"] = bool(go_feas)
+                        _launch(C6)
+
+            # ── feasibility check result (Check feasibility, or Run blocked) ──
+            import diag_ui as _DU
+            _F6 = st.session_state.get("opt_feas")
+            if st.session_state.get("opt_applied_note"):
+                st.info(st.session_state.pop("opt_applied_note"))
+            if _F6 and _F6.get("file") == tmp_path and _F6.get("rep"):
+                _fm6 = _F6["rep"]["fmap"]
+                if _F6.get("blocked"):
+                    st.subheader("Run not started: no design can pass")
+                    _DU.feasibility_panel(_F6["rep"], key="feas_blk", blocked=True)
+                    _rb = st.columns([1, 1, 2])
+                    if _rb[0].button("Run anyway", key="feas_run_anyway",
+                                     help="The pre-screen tries a few representative tube layouts per "
+                                          "pair; the search tries many more. Run anyway if you think a "
+                                          "layout it did not try could work."):
+                        _F6["blocked"] = False
+                        _launch(_F6["C"])
+                        st.rerun()
+                    if _rb[1].button("Dismiss", key="feas_dismiss"):
+                        st.session_state.pop("opt_feas", None)
+                        st.rerun()
+                elif _F6.get("show"):
+                    with st.expander(f"Feasibility check: {_fm6['n_ok']} of {_fm6['n_pairs']} tip/base "
+                                     "pairs can work", expanded=True):
+                        _DU.feasibility_panel(_F6["rep"], key="feas_chk")
+                else:
+                    st.caption(f"Feasibility check before the run: {_fm6['n_ok']} of {_fm6['n_pairs']} "
+                               f"tip/base pairs can work ({_F6['rep']['seconds']:.1f} s).")
+
+            with st.expander("🛠 Troubleshoot", expanded=False):
+                st.caption("Uses the settings last submitted with Run or Check feasibility. Nothing "
+                           "here changes your settings unless you click an Apply button.")
+                _tc = st.columns([1, 1.4, 1])
+                if _tc[0].button("Which rule blocks?", key="ts_relax",
+                                 help="Switches off ONE rule at a time and repeats the fast "
+                                      "pre-screen (about 5-15 s)."):
+                    import diagnostics as _D7
+                    with st.spinner("Testing each rule on its own…"):
+                        _C7 = _make_C6()
+                        _m7 = _D7.feasibility_map(base6, spec6, _C7)
+                        st.session_state["ts_relax_rows"] = dict(
+                            file=tmp_path, rows=_D7.rule_relaxation(base6, spec6, _C7, _m7),
+                            n_ok=_m7["n_ok"], n_pairs=_m7["n_pairs"])
+                import diagnostics as _D8
+                _rules8 = _D8.active_rules(_make_C6())
+                _sel8 = _tc[1].selectbox("Relax this rule", _rules8, key="ts_rule",
+                                         format_func=lambda r_: _D8.RULES.get(r_, r_))
+                if _tc[2].button("Find the closest design", key="ts_closest",
+                                 help="A short search (about 1-2 min) with only the selected rule "
+                                      "relaxed: the lightest design that breaks just that rule, and "
+                                      "by how much."):
+                    with st.spinner("Short search with one rule relaxed…"):
+                        st.session_state["ts_closest_res"] = dict(
+                            file=tmp_path, c=_D8.closest_design(base6, spec6, _make_C6(), _sel8))
+                _tr = st.session_state.get("ts_relax_rows")
+                if _tr and _tr.get("file") == tmp_path:
+                    st.markdown(f"**Which rule blocks?** (now {_tr['n_ok']} of {_tr['n_pairs']} pairs pass)")
+                    _DU.relax_table(_tr["rows"])
+                _tcl = st.session_state.get("ts_closest_res")
+                if _tcl and _tcl.get("file") == tmp_path:
+                    _DU.closest_view(_tcl["c"])
+                _Rl = st.session_state.get("opt_result")
+                if _Rl and _Rl.get("file") == tmp_path and (_Rl["res"].get("diag") or {}):
+                    st.markdown("**Last run: pre-screen rejections**")
+                    st.markdown("\n".join(f"- {x}" for x in _D8.summary_lines(_Rl["res"]["diag"])))
+                    _ex = (_Rl["res"]["diag"] or {}).get("examples") or {}
+                    if _ex:
+                        st.dataframe(pd.DataFrame([{
+                            "Reason": _DU._label(k_), "Example tip / base (in)": f"{v_['tip']:g} / {v_['base']:g}",
+                            "Layout": v_.get("layout") or "—", "Detail": v_.get("detail", "")}
+                            for k_, v_ in _ex.items()]), width="stretch", hide_index=True)
 
             # ── attach to this file's run (new, still going, or finished) ──
             S = st.session_state
@@ -1974,6 +2137,9 @@ with tab6:
                             st.info(f"No unexamined combination can weigh less than {lbw:,.0f} lb, which is "
                                     f"heavier than the recommended {ww:,.0f} lb — the result is optimal for "
                                     "these constraints despite the early stop.")
+                elif res.get("winner") is None:
+                    st.caption(f"Search finished in {res['elapsed']:.0f} s ({res['n_evals']:,} screening "
+                               "evaluations).")
                 else:
                     st.success(f"Search completed in {res['elapsed']:.0f} s ({res['n_evals']:,} screening "
                                "evaluations): every combination in the ranges was sized or ruled out.")
@@ -1996,24 +2162,47 @@ with tab6:
                              "Designs below were accepted on strength alone and may exceed the deflection "
                              "limits in the XML. Set the target to 100 to enforce them.")
                 win = res["winner"]
-                if win is None and res.get("bp_rejected"):
-                    st.error(f"All {len(res['bp_rejected'])} verified shaft designs were rejected by the base "
-                             "plate screen: their base is too small to fit enough #18J anchor bolts on the rule "
-                             "bolt circle. Raise the base diameter range, or untick the base plate screen, "
-                             "re-run, and review the plate options in Tab 7.")
-                elif win is None:
-                    st.error("No design satisfied all constraints and load cases. "
-                             "Widen the diameter / thickness / taper ranges and re-run.")
-                    if getattr(C6, "arm_fit", None):
-                        st.warning("Arm connection width fit was enforced: the pole must be at least "
-                                   "the 'AF needed' of Tab 8 at every checked arm. Raise the tip / "
-                                   "diameter range, or review the bracket plates in Tab 8.")
+                if win is None:
+                    if res.get("bp_rejected"):
+                        st.error(f"All {len(res['bp_rejected'])} verified shaft designs were rejected by the "
+                                 "base plate check with their own reactions: their base is too small to fit "
+                                 "enough anchor bolts on the rule bolt circle.")
+                    # warnings about the XML itself (shown only when they apply)
+                    _xw = []
+                    if not _xml_bp6 and not spec6.embedment:
+                        _xw.append("The XML has **no base plate** although the pole is not embedded. The base "
+                                   "plate rule was " + ("**on** for this run (you answered Yes)."
+                                                        if C6.bp_rules is not None else "**off** for this run."))
+                    if (B.get('strength') or 0) > 100 or (B.get('defl') or 0) > 100:
+                        _xw.append(f"The XML design itself is at {B['strength']:.1f}% strength / "
+                                   + (f"{B['defl']:.1f}%" if B.get('defl') is not None else "—")
+                                   + " deflection, so its geometry is not a usable starting point.")
+                    try:
+                        from geometry import w_over_t as _wot
+                        _wmax = max((_wot(tb['d_bot'], tb['thickness'], BR), tb['tube_no']) for tb in lay6)
+                        if _wmax[0] > C6.max_wt + 1e-9:
+                            _xw.append(f"The XML design has w/t {_wmax[0]:.1f} in tube {_wmax[1]} "
+                                       f"(limit {C6.max_wt:g}).")
+                    except Exception:
+                        pass
                     if getattr(C6, "keepout", None):
-                        st.warning("Bracket / vang clearances were enforced. They may leave no room "
-                                   "for slip joints: each slip joint needs a free stretch of pole about "
-                                   "as long as its lap, plus the clearances above and below each row, "
-                                   "and no tube may exceed the max length. Reduce the clearances or "
-                                   "untick the rule to see the unconstrained design.")
+                        from keepout import zone_conflict as _zc
+                        for tb in lay6[:-1]:
+                            if tb['joint_type'] == 'slip':
+                                _zt, _zb = tb['lap_top'], tb['lap_bottom']
+                            elif tb['joint_type'] == 'flange':
+                                _zt = _zb = tb['end']
+                            else:
+                                continue
+                            for st_ in C6.keepout:
+                                _w = _zc(_zt, _zb, st_)
+                                if _w:
+                                    _xw.append(f"The XML design's {tb['joint_type']} joint below tube "
+                                               f"{tb['tube_no']} ({_zt:.2f}–{_zb:.2f} ft from top) is inside "
+                                               f"the {st_.label} clearance zone: {_w}.")
+                    _DU.nodesign_view(res, R.get("nodesign"), key="nd", xml_warnings=_xw)
+                    if R.get("nodesign_err"):
+                        st.caption(f"The detailed diagnosis failed: {R['nodesign_err']}. Use 🛠 Troubleshoot.")
                 else:
                     sw = summarize(win, C6)
                     st.subheader("Recommended design")
@@ -2364,6 +2553,10 @@ with tab6:
                         lg = R["log"]
                         wb = R.get("w_base") or w_base
                         st.caption(log_counts(lg))
+                        import diagnostics as _Dlg
+                        _pl = _Dlg.summary_lines(res.get("diag") or {})
+                        if _pl:
+                            st.caption("Pre-screen (not in the table, no analysis): " + " · ".join(_pl))
                         f_ = st.radio("Show", ["All", "Pass", "Fail", "Rejected"], horizontal=True,
                                       key="o_log_filter", label_visibility="collapsed")
                         sel = lg if f_ == "All" else [r for r in lg if r["Result"] == f_]
