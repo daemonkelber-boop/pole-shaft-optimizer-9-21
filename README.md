@@ -139,3 +139,17 @@ per-type setting (sheet values: bent 1.0 in, 3-piece 1.5 in). Optional bolt inpu
 height, which the slip-joint clearance check can use instead of the typed height. Scope: width fit
 only — bolt, vang, bracket and weld strength are not checked yet. Regression against the sheets:
 `pytest tests/test_arm_connection.py`.
+
+## Optimizer runs: background worker + run tracker
+
+Optimizer runs execute in a background worker on the server (`run_tracker.py`), not inside the
+browser session, so switching windows, reloading or clicking other controls no longer stops them.
+Re-open the page (URL keeps `?run=<id>`) or re-upload the same XML to re-attach. **Stop run**
+ranks the designs found so far.
+
+**Tab 6 → Run tracker & error log** lists every run: status (running / done / stopped / error /
+orphaned), phase, evaluations, memory, the last code position, stall stacks, the full traceback
+and downloadable `trace.jsonl` / `status.json` / `error.log` / candidate CSV. Heartbeats also go to
+stdout as `[opt-trace]` lines (Streamlit Cloud "Manage app" log). A run marked **orphaned** means
+the server process restarted during it (out of memory, redeploy or sleep); its last heartbeat shows
+how far it got and the memory it was using.

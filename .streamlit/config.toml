@@ -86,3 +86,10 @@ secondaryBackgroundColor = "#0d3d55"
 textColor = "#e8f0f4"
 borderColor = "#2a4a5c"
 primaryColor = "#3d98d3"
+
+[server]
+# Keep a browser session alive for 2 h after its websocket drops (default 120 s).
+# A backgrounded tab often loses the websocket; with the default, Streamlit
+# cleaned up the session after 2 min and the uploaded XML / results were lost.
+# Optimizer runs themselves no longer depend on the session (run_tracker.py).
+disconnectedSessionTTL = 7200

@@ -163,6 +163,161 @@ def log_counts(rows) -> str:
     return f"{len(rows):,} candidates tried · ✅ {n_p:,} pass · ❌ {n_f:,} fail · ⛔ {n_r:,} rejected before analysis"
 
 
+# ── Optimizer runs: background worker + tracer (run_tracker.py) ───────────
+import run_tracker as RT
+
+
+def _session_id():
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        c_ = get_script_run_ctx()
+        return c_.session_id if c_ else None
+    except Exception:
+        return None
+
+
+@st.fragment(run_every=3.0)
+def live_run_panel(run_id):
+    """Live view of a background run. Only this fragment refreshes (every
+    3 s); the run itself does not depend on the page being open."""
+    import time as _t
+    run = RT.get(run_id)
+    if run is None:
+        st.warning("This run is no longer in the server's memory -- the server process restarted. "
+                   "Its last heartbeat is in **Run tracker & error log** below.")
+        return
+    RT.note_session(run, _session_id())
+    if not run.alive:
+        st.rerun()                    # finished: full rerun shows the results
+        return
+    o = run.opt
+    w_base = run.meta.get("w_base") or 0.0
+    tl = run.meta.get("time_limit_s") or 0.0
+    el = _t.time() - run.started
+    st.progress(min(max(run.frac, 0.0), 1.0), text=run.msg or run.phase)
+    c = st.columns(5)
+    c[0].metric("Phase", run.phase)
+    c[1].metric("Elapsed", f"{el / 60:.1f} / {tl / 60:.0f} min")
+    c[2].metric("Evaluations", f"{getattr(o, 'n_evals', 0):,}")
+    c[3].metric("Passing designs found", f"{len(getattr(o, 'found', {}) or {}):,}")
+    bw = getattr(o, "best_weight", float("inf")) if o is not None else float("inf")
+    if bw < float("inf") and w_base:
+        d = bw - w_base
+        c[4].metric("Best weight (screened, not yet verified)", f"{bw:,.0f} lb",
+                    f"{d:+,.0f} lb ({d / w_base * 100:+.1f}%) vs baseline", delta_color="inverse")
+    else:
+        c[4].metric("Best weight (screened)", "—")
+    snap = run.snapshot()
+    idle = snap["since_progress_s"]
+    st.caption(f"Run **{run.id}** runs in the background on the server: you can switch windows, "
+               "use other tabs or reload the page and it keeps going (re-open this page or "
+               f"re-upload the same XML to see it again). Memory {snap.get('rss_mb', '—')} MB "
+               f"(peak {snap.get('peak_rss_mb') or '—'}) · last progress {idle:.0f} s ago.")
+    if idle >= RT.STALL_S:
+        st.warning(f"No progress for {idle:.0f} s. The worker's current position is being "
+                   "logged; see Run tracker & error log.")
+    if st.button("■ Stop run (keep the designs found so far)", key=f"stop_{run.id}"):
+        RT.stop(run.id)
+        st.toast("Stop requested -- ranking the designs found so far")
+    if run.meta.get("log_on") and o is not None:
+        rows = list(o.log)
+        st.markdown("**Candidates as they are tried** — refreshes every 3 s. Click a column header "
+                    "to sort.")
+        st.caption(log_counts(rows) + (
+            f" · table shows the newest {LIVE_LOG_ROWS:,}" if len(rows) > LIVE_LOG_ROWS else ""))
+        lt_all, lt_pass = st.tabs(["All candidates (in order tried)", "Passing — lightest first"])
+        with lt_all:
+            st.dataframe(cand_log_df(rows[-LIVE_LOG_ROWS:], w_base), height=460, hide_index=True,
+                         width="stretch", column_config=LOG_COLS)
+        with lt_pass:
+            dp = cand_log_df([r for r in rows if r["Result"] == "Pass"], w_base)
+            if not dp.empty:
+                dp = dp.sort_values(["Weight (lb)", "#"]).head(2000)
+            st.dataframe(dp, height=460, hide_index=True, width="stretch", column_config=LOG_COLS)
+
+
+_STATUS_ICON = {"running": "⏳ running", "starting": "⏳ starting", "done": "✅ done",
+                "stopped": "■ stopped", "error": "❌ error", "orphaned": "💀 orphaned"}
+
+
+def run_tracker_panel():
+    """Every optimizer run (this server process and earlier ones): status,
+    trace, memory, where it stopped, error log, downloads."""
+    hist = RT.history()
+    bad = [h for h in hist[:5] if h.get("status") in ("error", "orphaned")]
+    with st.expander("🛰 Run tracker & error log", expanded=bool(bad)):
+        pi = RT.process_info()
+        st.caption(f"Server process {pi['pid']} up {pi['uptime_min']:.0f} min (since {pi['started']}) · "
+                   f"memory {pi.get('rss_mb', '—')} MB · free on host {pi.get('sys_avail_mb', '—')} MB. "
+                   "A short uptime with an 'orphaned' run below means the server restarted during "
+                   "that run (usually out of memory, a redeploy, or app sleep).")
+        if not hist:
+            st.info("No optimizer runs yet on this server.")
+            return
+        st.button("↻ Refresh", key="rt_refresh")
+        cols = ["id", "status", "file_name", "started", "phase", "elapsed_s", "n_evals", "n_found",
+                "log_rows", "best_weight", "rss_mb", "peak_rss_mb", "since_progress_s", "error"]
+        df = pd.DataFrame([{k: h.get(k) for k in cols} for h in hist])
+        df["status"] = df["status"].map(lambda v: _STATUS_ICON.get(v, v))
+        df["elapsed_s"] = (pd.to_numeric(df["elapsed_s"], errors="coerce") / 60).round(1)
+        df = df.rename(columns={"elapsed_s": "elapsed (min)", "n_evals": "evals", "n_found": "passing",
+                                "log_rows": "log rows", "best_weight": "best (lb)",
+                                "rss_mb": "RSS (MB)", "peak_rss_mb": "peak RSS (MB)",
+                                "since_progress_s": "s since progress"})
+        st.dataframe(df, hide_index=True, width="stretch", height=min(38 * (len(df) + 1), 300))
+
+        ids = [h["id"] for h in hist]
+        by_id = {h["id"]: h for h in hist}
+        sel = st.selectbox("Inspect run", ids, key="rt_sel",
+                           format_func=lambda i: f"{i} · {_STATUS_ICON.get(by_id[i].get('status'), '')} · "
+                                                 f"{by_id[i].get('file_name') or ''}")
+        h = by_id[sel]
+        if h.get("error"):
+            st.error(h["error"])
+        err = RT.file_bytes(sel, "error.log")
+        if err:
+            st.markdown("**Error log**")
+            st.code(err.decode("utf-8", "replace")[-10000:])
+        tr = RT.read_trace(sel, last=2000)
+        if tr:
+            last = next((e for e in reversed(tr) if e.get("where")), None)
+            if last:
+                st.markdown(f"**Last known position** ({last.get('t')}, {last.get('elapsed_s', 0) / 60:.1f} min, "
+                            f"{last.get('phase')}): `{last['where']}`")
+            hb = [e for e in tr if e.get("event") == "heartbeat" and e.get("rss_mb") is not None]
+            if len(hb) >= 2:
+                st.markdown("**Memory (RSS, MB) over the run**")
+                st.line_chart(pd.DataFrame({"min": [e["elapsed_s"] / 60 for e in hb],
+                                            "RSS (MB)": [e["rss_mb"] for e in hb]}).set_index("min"),
+                              height=180)
+            for e in [e for e in tr if e.get("event") == "stall"][-3:]:
+                with st.expander(f"Stall at {e.get('t')} — {e.get('idle_s')} s without progress: worker stack"):
+                    st.code("".join(e.get("stack") or []))
+            quiet = st.checkbox("Hide progress / heartbeat events", value=True, key="rt_quiet")
+            ev = [e for e in tr if not (quiet and e.get("event") in ("progress", "heartbeat"))]
+            show = ["t", "elapsed_s", "event", "phase", "msg", "n_evals", "n_found", "best_weight",
+                    "rss_mb", "where", "error", "note", "status", "trunc_reason"]
+            tdf = pd.DataFrame([{k: e.get(k) for k in show} for e in ev[-500:]])
+            tdf = tdf.dropna(axis=1, how="all")
+            st.markdown("**Trace events** (newest last)")
+            st.dataframe(tdf, hide_index=True, width="stretch", height=300)
+        d = st.columns(4)
+        for i_, (nm, mime) in enumerate((("trace.jsonl", "application/json"), ("status.json", "application/json"),
+                                         ("error.log", "text/plain"))):
+            b = RT.file_bytes(sel, nm)
+            if b:
+                d[i_].download_button(f"⬇ {nm}", b, file_name=f"{sel}_{nm}", mime=mime, key=f"rt_dl_{nm}")
+        r_ = RT.get(sel)
+        if r_ is not None and r_.opt is not None and getattr(r_.opt, "log", None):
+            csv = pd.DataFrame(list(r_.opt.log)).to_csv(index=False).encode()
+            d[3].download_button("⬇ candidate log (CSV)", csv, file_name=f"{sel}_candidates.csv",
+                                 mime="text/csv", key="rt_dl_cand")
+        fl = RT.faults_log()
+        if fl and "Thread" in fl:
+            with st.expander("Server crash / shutdown stack dumps (faults.log)"):
+                st.code(fl)
+
+
 def show_error(e):
     st.error(f"Error: {e}")
     st.code(traceback.format_exc())
@@ -1732,73 +1887,72 @@ with tab6:
                     C6.max_segments = max(C6.max_segments, _n6)
                     C6.fix_bottom = False
 
-                run_hdr = st.empty()
-                run_hdr.subheader("Running")
-                bar = st.progress(0.0, text="Starting")
-                live = st.empty()
-                holder, last, last_tbl = [], [0.0], [0.0]
-                log_on = bool(S.o_log_all)
-                log_box = st.empty()
-                if log_on:
-                  with log_box.container():
-                      st.markdown("**Candidates as they are tried** — scroll freely; the tables keep "
-                                  "your position while new rows are added at the bottom. Click a column "
-                                  "header to sort. Don't click other controls until the run finishes "
-                                  "(that restarts the app and stops the run).")
-                      log_cap = st.empty()
-                      lt_all, lt_pass = st.tabs(["All candidates (in order tried)",
-                                                 "Passing — lightest first"])
-                      with lt_all:
-                          tbl_all = st.empty()
-                      with lt_pass:
-                          tbl_pass = st.empty()
+                # Run in a background worker owned by the server (run_tracker):
+                # switching windows, a dropped websocket, reloading the page or
+                # clicking other controls no longer kills the run.
+                _busy = [r_ for r_ in RT.active_runs() if r_.meta.get("file") == tmp_path]
+                if _busy:
+                    st.warning(f"A run on this XML is already going ({_busy[0].id}). Stop it below "
+                               "before starting another.")
+                else:
+                    _log_on = bool(S.o_log_all)
 
-                def _tables(o):
-                    rows = o.log
-                    log_cap.caption(log_counts(rows) + (
-                        f" · table shows the newest {LIVE_LOG_ROWS:,}" if len(rows) > LIVE_LOG_ROWS else ""))
-                    tbl_all.dataframe(cand_log_df(rows[-LIVE_LOG_ROWS:], w_base), height=460,
-                                      hide_index=True, width="stretch", column_config=LOG_COLS)
-                    dp = cand_log_df([r for r in rows if r["Result"] == "Pass"], w_base)
-                    if not dp.empty:
-                        dp = dp.sort_values(["Weight (lb)", "#"]).head(2000)
-                    tbl_pass.dataframe(dp, height=460, hide_index=True, width="stretch",
-                                       column_config=LOG_COLS)
+                    def _factory(run_, _b=base6, _s=spec6, _c=C6, _l=_log_on, _O=Optimizer):
+                        return _O(_b, _s, _c, run_.progress, log_all=_l)
 
-                def _prog(f, m):
-                    bar.progress(min(max(f, 0.0), 1.0), text=m)
-                    if not holder or _time.time() - last[0] < 1.0:
-                        return
-                    last[0] = _time.time()
-                    o = holder[0]
-                    el = _time.time() - o.t0
-                    with live.container():
-                        c = st.columns(5)
-                        c[0].metric("Phase", o.phase)
-                        c[1].metric("Elapsed", f"{el / 60:.1f} / {C6.time_limit_s / 60:.0f} min")
-                        c[2].metric("Evaluations", f"{o.n_evals:,}")
-                        c[3].metric("Passing designs found", f"{len(o.found):,}")
-                        if o.best_weight < float('inf'):
-                            d = o.best_weight - w_base
-                            c[4].metric("Best weight (screened, not yet verified)",
-                                        f"{o.best_weight:,.0f} lb",
-                                        f"{d:+,.0f} lb ({d / w_base * 100:+.1f}%) vs baseline",
-                                        delta_color="inverse")
-                        else:
-                            c[4].metric("Best weight (screened)", "—")
-                    # tables: every ~2 s (each refresh resends the rows)
-                    if log_on and _time.time() - last_tbl[0] >= 2.0:
-                        last_tbl[0] = _time.time()
-                        _tables(o)
+                    def _finish(run_, opt_, res_, _c=C6, _f=tmp_path, _w=w_base):
+                        return dict(res=res_, C=_c, log=opt_.log, file=_f, w_base=_w, run_id=run_.id)
 
-                opt_real = Optimizer(base6, spec6, C6, _prog, log_all=bool(S.o_log_all))
-                holder.append(opt_real)
-                res = opt_real.run()
-                bar.empty(); live.empty(); run_hdr.empty(); log_box.empty()
-                st.session_state["opt_result"] = dict(res=res, C=C6, log=opt_real.log, file=tmp_path,
-                                                      w_base=w_base)
-                st.session_state.pop("opt_pick", None)
-                st.session_state.pop("opt_pickable", None)
+                    _settings = {k_: S[k_] for k_ in list(S.keys()) if str(k_).startswith("o_")
+                                 and isinstance(S[k_], (int, float, str, bool))}
+                    _run = RT.start(
+                        label=f"{uploaded.name} · {spec6.total_length:g} ft",
+                        meta=dict(file=tmp_path, file_name=uploaded.name, w_base=w_base,
+                                  time_limit_s=C6.time_limit_s, log_on=_log_on),
+                        factory=_factory, finish=_finish, settings=_settings)
+                    S["opt_run_id"] = _run.id
+                    st.query_params["run"] = _run.id
+                    for k_ in ("opt_result", "opt_pick", "opt_pickable", "opt_collected"):
+                        S.pop(k_, None)
+
+            # ── attach to this file's run (new, still going, or finished) ──
+            S = st.session_state
+            _rid = S.get("opt_run_id") or st.query_params.get("run")
+            _run = RT.get(_rid)
+            if _run is not None and _run.meta.get("file") != tmp_path:
+                _run = None
+            if _run is None:
+                # re-attach after a session reset: newest run on this same XML
+                # that is still going, or finished and not yet loaded here
+                for r_ in RT.runs_for_file(tmp_path):
+                    if r_.alive or (r_.result is not None and not S.get("opt_result")):
+                        _run = r_
+                        break
+            if _run is not None:
+                S["opt_run_id"] = _run.id
+                if _run.alive:
+                    st.subheader("Running")
+                    live_run_panel(_run.id)
+                else:
+                    if _run.result is not None and S.get("opt_collected") != _run.id:
+                        S["opt_result"] = _run.result
+                        S["opt_collected"] = _run.id
+                        S.pop("opt_pick", None)
+                        S.pop("opt_pickable", None)
+                    if _run.status == "error" and S.get("opt_err_seen") != _run.id:
+                        st.error(f"Run {_run.id} failed in phase **{_run.phase}** after "
+                                 f"{((_run.ended or _time.time()) - _run.started) / 60:.1f} min: "
+                                 f"{_run.error}. Full traceback and trace below in **Run tracker & "
+                                 "error log**.")
+                        with st.expander("Traceback", expanded=True):
+                            st.code(_run.tb or "")
+                        if st.button("Dismiss error", key="opt_err_dismiss"):
+                            S["opt_err_seen"] = _run.id
+                            st.rerun()
+                    elif _run.status == "stopped" and S.get("opt_collected") == _run.id:
+                        st.info(f"Run {_run.id} was stopped by you after "
+                                f"{((_run.ended or _time.time()) - _run.started) / 60:.1f} min; the "
+                                "designs below are the ones found and verified before the stop.")
 
             R = st.session_state.get("opt_result")
             if R and R["file"] == tmp_path:
@@ -2225,6 +2379,15 @@ with tab6:
 
 
 # ── TAB 7: BASE PLATE & ANCHOR BOLTS ───────────────────────────────────────
+with tab6:
+    run_tracker_panel()
+
+with st.sidebar:
+    for r_ in RT.active_runs():
+        st.info(f"⏳ Optimizer running: {r_.meta.get('file_name')} · {r_.phase} · "
+                f"{(__import__('time').time() - r_.started) / 60:.1f} min · "
+                f"{getattr(r_.opt, 'n_evals', 0):,} evals")
+
 with tab7:
     st.header("Base Plate & Anchor Bolt Options")
     with st.expander("ℹ️ How to use this tab", expanded=True):

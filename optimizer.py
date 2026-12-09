@@ -420,6 +420,8 @@ class Optimizer:
         self.history: List[Tuple[int, float, float]] = []   # (evals, seconds, best screened lb)
         self.best_weight = float('inf')
         self.phase = 'Baseline analysis'
+        #: optional callable -> True when the user asked to stop (run tracker)
+        self.stop_check: Optional[Callable[[], bool]] = None
 
         # baseline run: screening cases + moment envelope for the bound
         self.progress(0.0, "Analysing baseline design (all load cases)")
@@ -1048,7 +1050,15 @@ class Optimizer:
         e, _ = self._eval(Design(d.tip, d.base, d.uppers, tuple(ts)), full)
         return e
 
+    def _stopped(self) -> bool:
+        if self.stop_check is not None and self.stop_check():
+            self.trunc_reason = "stopped by user"
+            return True
+        return False
+
     def _over_budget(self) -> bool:
+        if self._stopped():
+            return True
         if self.n_evals >= self.C.max_evaluations:
             self.trunc_reason = f"evaluation cap ({self.C.max_evaluations:,}) reached"
             return True
@@ -1256,6 +1266,9 @@ class Optimizer:
         verified: Dict[tuple, Evaluated] = {}
         self.phase = 'Verifying on all load cases'
         for i, e in enumerate(pool):
+            if self._stopped():
+                self.truncated = True
+                break
             self.progress(0.8 + 0.18 * i / max(len(pool), 1),
                           f"Verifying on all load cases: {i + 1}/{len(pool)}")
             v = self.size(e.design, full=True, budget=False)
@@ -1284,6 +1297,9 @@ class Optimizer:
                     heapq.heappush(heap, (e.weight, cnt, ver, e)); cnt += 1
             rescreens = 0
             while heap and self.verify_extra < C.verify_extra_max and rescreens < 4 * C.verify_extra_max:
+                if self._stopped():
+                    self.truncated = True
+                    break
                 w0, _, v0, e = heapq.heappop(heap)
                 vbest = min(v.weight for v in verified.values())
                 if w0 > vbest * margin:
